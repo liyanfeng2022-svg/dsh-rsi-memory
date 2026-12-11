@@ -8,6 +8,7 @@ import { describe, it } from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { buildCorpusSplit } from '../src/analysis/corpus.ts'
 import { buildEpisodesFromSession } from '../src/extractor/episode-builder.ts'
+import { mountRealtimeFrictionExtractor } from '../src/extractor/index.ts'
 import {
   extractBashCommandIntent,
   isBenignBashNonZero,
@@ -700,5 +701,77 @@ describe('classifyHumanUserMessage: English phrasing', () => {
     assert.equal(isQuestionMessage('How do I run the integration tests'), true)
     assert.equal(classifyHumanUserMessage('ok', true).kind, 'continuation')
     assert.equal(classifyHumanUserMessage('go on', true).kind, 'continuation')
+  })
+})
+
+describe('mountRealtimeFrictionExtractor: Cordis 4.0 root compatibility', () => {
+  it('reads root via Symbol.for("cordis.root") or constructor.root without crashing when ctx.root throws', () => {
+    const rootEvents: string[] = []
+    const rootCtx = {
+      on(event: string) {
+        rootEvents.push(event)
+        return () => {}
+      },
+    }
+
+    // 1. Cordis 4.0 proxy that throws on `ctx.root` and exposes root via Symbol.for('cordis.root')
+    const cordis4GlobalSymTarget: any = {
+      on() {
+        return () => {}
+      },
+      [Symbol.for('cordis.root')]: rootCtx,
+    }
+    const cordis4GlobalSymCtx = new Proxy(cordis4GlobalSymTarget, {
+      get(target, prop, receiver) {
+        if (prop === 'root') throw new Error('property "root" is not available in Cordis 4.0')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const dispose1 = mountRealtimeFrictionExtractor(cordis4GlobalSymCtx, { idleExtractMs: 0 })
+    assert.ok(rootEvents.includes('session/disposed'))
+    dispose1()
+
+    // 2. Cordis 4.0 proxy exposing root via Context.root (ctx.constructor.root)
+    const customRootSym = Symbol('cordis.custom.root')
+    const rootEvents2: string[] = []
+    const rootCtx2 = {
+      on(event: string) {
+        rootEvents2.push(event)
+        return () => {}
+      },
+    }
+    class FakeCordis4Context {
+      static root = customRootSym;
+      [customRootSym] = rootCtx2
+      on() {
+        return () => {}
+      }
+    }
+    const cordis4CtorCtx = new Proxy(new FakeCordis4Context(), {
+      get(target, prop, receiver) {
+        if (prop === 'root') throw new Error('property "root" is not available in Cordis 4.0')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+    const dispose2 = mountRealtimeFrictionExtractor(cordis4CtorCtx as any, { idleExtractMs: 0 })
+    assert.ok(rootEvents2.includes('session/disposed'))
+    dispose2()
+
+    // 3. Legacy Cordis 3.x fallback via `ctx.root`
+    const legacyEvents: string[] = []
+    const legacyCtx = {
+      on() {
+        return () => {}
+      },
+      root: {
+        on(event: string) {
+          legacyEvents.push(event)
+          return () => {}
+        },
+      },
+    }
+    const dispose3 = mountRealtimeFrictionExtractor(legacyCtx, { idleExtractMs: 0 })
+    assert.ok(legacyEvents.includes('session/disposed'))
+    dispose3()
   })
 })

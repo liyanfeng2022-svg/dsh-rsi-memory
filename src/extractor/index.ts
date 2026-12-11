@@ -194,6 +194,38 @@ export function writeSessionFrictionTrace(
   }
 }
 
+const CORDIS_ROOT_SYMBOL = Symbol.for('cordis.root')
+
+function resolveRootContext<T extends { on(event: string, listener: (...args: any[]) => void): () => void }>(
+  ctx: T & { root?: unknown; [key: symbol]: unknown },
+): { on(event: string, listener: (...args: any[]) => void): () => void } {
+  const candidates: unknown[] = []
+  try {
+    const ctorRoot = (ctx.constructor as { root?: unknown } | undefined)?.root
+    if (typeof ctorRoot === 'symbol') {
+      candidates.push(ctx[ctorRoot])
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    candidates.push(ctx[CORDIS_ROOT_SYMBOL])
+  } catch {
+    // ignore
+  }
+  try {
+    candidates.push(ctx.root)
+  } catch {
+    // Cordis 4.0 removed `ctx.root` and throws when accessing undeclared properties on a context proxy.
+  }
+  for (const candidate of candidates) {
+    if (candidate && typeof (candidate as { on?: unknown }).on === 'function') {
+      return candidate as { on(event: string, listener: (...args: any[]) => void): () => void }
+    }
+  }
+  return ctx
+}
+
 /**
  * Subscribe to `session/disposed`, `agent/disposed`, and `turn/end` (idle timeout) on `ctx`
  * to extract friction episodes and persist `<session-id>.friction.json` under `~/.dsh/rsi/traces/`.
@@ -289,8 +321,7 @@ export function mountRealtimeFrictionExtractor(
     idleTimers.set(session, timer)
   }
 
-  const rootCtx =
-    ctx.root && typeof ctx.root.on === 'function' ? ctx.root : ctx
+  const rootCtx = resolveRootContext(ctx as any)
 
   const offSessionCreated = ctx.on('session/created', (session: LiveSessionLike) => {
     if (session && typeof session === 'object') {
