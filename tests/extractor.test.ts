@@ -676,3 +676,29 @@ describe('classifyHumanUserMessage: dispatches, pasted material, status reports'
     }
   })
 })
+
+describe('classifyHumanUserMessage: English phrasing', () => {
+  it('recognizes English corrections, prohibitions and preferences', () => {
+    assert.equal(classifyHumanUserMessage("That's wrong, I meant the staging config.", false).kind, 'correction')
+    assert.equal(classifyHumanUserMessage("No, don't touch the migrations folder.", false).kind, 'correction')
+    assert.equal(classifyHumanUserMessage("That's not what I asked for, keep the old layout.", false).kind, 'correction')
+    const halt = classifyHumanUserMessage("continue, but don't change the database schema", true)
+    assert.equal(halt.kind, 'correction')
+    const pref = classifyHumanUserMessage('From now on, always use pnpm instead of npm.', false)
+    assert.equal(pref.kind, 'correction')
+    assert.equal(pref.preferenceCandidate, 'user_preference')
+    const plan = classifyHumanUserMessage('Give me a plan first and wait until I approve it.', false)
+    assert.equal(plan.preferenceCandidate, 'user_preference')
+    const status = classifyHumanUserMessage('The API gateway is down since this morning, switch to the backup.', false)
+    assert.equal(status.preferenceCandidate, 'project_fact')
+  })
+
+  it('leaves ordinary English requests and questions alone', () => {
+    assert.equal(classifyHumanUserMessage('Please add a unit test for the parser.', false).kind, 'normal')
+    assert.equal(classifyHumanUserMessage('It always fails on the CI runner, can you take a look', false).kind, 'normal')
+    assert.equal(classifyHumanUserMessage('Why does the build fail on Node 22', false).kind, 'normal')
+    assert.equal(isQuestionMessage('How do I run the integration tests'), true)
+    assert.equal(classifyHumanUserMessage('ok', true).kind, 'continuation')
+    assert.equal(classifyHumanUserMessage('go on', true).kind, 'continuation')
+  })
+})

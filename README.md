@@ -10,7 +10,7 @@ A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds
 
 > This is a community plugin compatible with DeepSeek Harness. It is not an official DeepSeek project and is not endorsed by DeepSeek.
 
-> **Language support:** signals extracted from your own words (repeated rules, explicit lasting requests, corrections) currently recognize **Chinese** phrasing only. Signals from avoidable tool errors are language-independent and work for everyone.
+> **Language support:** signals extracted from your own words (repeated rules, explicit lasting requests, corrections) recognize **Chinese and English** phrasing. Signals from avoidable tool errors are language-independent.
 
 ---
 
@@ -110,8 +110,8 @@ The plugin parses dsh session logs directly, without calling a model. It extract
 | Signal | Meaning | Example |
 |---|---|---|
 | `user_repeat` | A rule you repeated across sessions | Saying "give me a plan first, change things only after I agree" for the third time |
-| `user_statement` | An explicit request to follow something from now on | 以后 "from now on", 每次都 "every time", 一律 "always", 记住 "remember", 不要再 "never again" |
-| `user_correction` | You corrected the agent, or interrupted it with a prohibition | "No, what I meant was…", or interrupting with "only look, don't change the code" |
+| `user_statement` | An explicit request to follow something from now on | "from now on", "every time", "always use …", "remember to …", "don't … again" (以后、每次都、一律、记住、不要再 in Chinese) |
+| `user_correction` | You corrected the agent, or interrupted it with a prohibition | "That's wrong, I meant…", "That's not what I asked for", or interrupting with "only look, don't change the code" |
 | `user_revert` | You reverted a change the agent made | — |
 | `edit_unread` / `edit_stale_read` | Editing a file without reading it, or based on stale content | `file has not been read` |
 | `edit_no_match` / `edit_multi_match` | `old_string` not found, or matching several places | `old_string was not found` |
@@ -359,7 +359,7 @@ The MCP memory file is located through the `MEMORY_FILE_PATH` environment variab
 - **Little data means slow verdicts**: effectiveness depends on the number of sessions. In a project with few sessions, most entries stay at "not enough data" for a long time.
 - **Remembering is not the same as complying**: some rules are in memory, yet the model may still break them in long sessions. The recurrence report marks such entries "no difference yet"; you can watch them with a shadow guard first, then decide whether to turn it into a real guard.
 - **The reviewer is a model**: it can be wrong. High-risk kinds always go to you, and automatically applied entries are protected by the trial period.
-- **Language**: text-based signals currently recognize Chinese phrasing only.
+- **Language**: text-based signals recognize Chinese and English phrasing through fixed patterns. Other languages, and unusual wording in these two, are not recognized; English support is newer and has been checked on test cases rather than on months of real sessions.
 
 ---
 

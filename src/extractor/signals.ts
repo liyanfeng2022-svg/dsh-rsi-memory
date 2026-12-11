@@ -101,17 +101,40 @@ export function isQuestionMessage(text: string): boolean {
   if (/(什么原因|怎么回事|为什么会|能不能|可以吗|是不是.*\?|如何解决|怎么解决)/.test(trimmed) && !/(不要|别|不对|错了|禁止|必须)/.test(trimmed)) {
     return true
   }
+  // English: a sentence opening with a question word, even without "?" (requests such as "can you …" are not questions here).
+  if (/^(what|why|how|where|when|which|who)\b/i.test(firstSentence) && !EN_PROHIBITION.test(trimmed)) {
+    return true
+  }
   return false
 }
+
+/** English "don't / do not / never / stop …" followed by an action. */
+const EN_PROHIBITION =
+  /\b(?:don'?t|do not|never|stop|must ?n[o']t|should ?n[o']t|no more|no need to)\s+(?:\w+\s+){0,2}?(?:run|execute|change|modify|edit|touch|delete|remove|commit|push|implement|start|install|use|write|create|deploy|restart|apply|merge|do|make|add|copy|move|pull|read|open|repeat|guess|ask)\b/i
 
 /** General explicit correction / negation patterns (no project-specific vocabulary) */
 const CORRECTION_PATTERNS: { pattern: RegExp; reason: string }[] = [
   { pattern: /(不对|错了|弄错了|搞错了|理解错了|理解反了|看错了|写错了|改错了)/, reason: 'explicit_negation' },
+  {
+    pattern: /(^no[,.!]\s|\b(?:that'?s|that is|this is|it'?s) (?:wrong|not right|incorrect)\b|\byou(?:'ve| have)? (?:got it wrong|misunderstood|misread)\b|\bwrong (?:file|place|directory|branch|path|command)\b)/i,
+    reason: 'explicit_negation',
+  },
   { pattern: /(不是这样|不是这个意思|我说的是|我指的是|我是让你|不是让你|没让你)/, reason: 'intent_clarification' },
+  {
+    pattern: /\b(?:what i meant|i meant|that'?s not what i (?:asked|meant|said|wanted)|i didn'?t ask you to|i never asked you to|i told you (?:to|not to))\b/i,
+    reason: 'intent_clarification',
+  },
   { pattern: /(跑偏了|偏题了|又在重复|反复重复|死循环|卡住了)/, reason: 'loop_or_drift' },
+  { pattern: /\b(?:going in circles|you keep (?:repeating|doing|trying)|stuck in a loop|off track|off topic)\b/i, reason: 'loop_or_drift' },
   { pattern: /(不要执行|别执行|先不要动手|先给方案|我同意后才能执行|不要改|别改|不要删|不能删除|停一下|任务暂停)/, reason: 'workflow_halt_or_boundary' },
+  {
+    pattern: /(\b(?:don'?t|do not) (?:run|execute|change|modify|edit|touch|delete|remove|implement|start)\b|^(?:stop|hold on|wait)\b|\b(?:plan|proposal) first\b|\buntil i (?:approve|confirm|say so|agree)\b|\bonly after i (?:approve|confirm|agree)\b|\bread[- ]only\b)/i,
+    reason: 'workflow_halt_or_boundary',
+  },
   { pattern: /(不需要这个|不要污染|不要自动安装|不要直接)/, reason: 'unwanted_action' },
+  { pattern: /\b(?:i don'?t need (?:this|that)|don'?t (?:install|pollute)|don'?t (?:just|directly|automatically) \w+)\b/i, reason: 'unwanted_action' },
   { pattern: /(不是\s*git\s*仓库|不能用\s*git|不是分支)/i, reason: 'factual_correction' },
+  { pattern: /\b(?:(?:it'?s|this is|that'?s|is) not a git repo(?:sitory)?|can'?t use git|isn'?t a branch)\b/i, reason: 'factual_correction' },
 ]
 
 /** Dispatching a task or plan: only a short lead-in written before it can carry a correction. */
@@ -120,8 +143,10 @@ const TASK_DISPATCH_PATTERN = /(请按\s*\S*\s*执行|请执行实施计划|继�
 const DISPATCH_LEAD_IN_DIRECTIVE = /(使用|改用|用|必须|不要|别|先|由|只能|务必)/
 
 /** The user reporting the state of an external system (availability, outage, workspace), not correcting the agent. */
-const STATUS_REPORT_PATTERN = /(不可用|已下线|下线了|停用了|挂了|宕机|恢复了|已恢复|欠费|已过期|被.{0,6}回收)/
-const STRONG_CORRECTION_PATTERN = /(不对|错了|弄错|搞错|理解错|理解反|我说的是|我指的是|不是让你|没让你|又在重复|不要|别再|禁止)/
+const STATUS_REPORT_PATTERN =
+  /(不可用|已下线|下线了|停用了|挂了|宕机|恢复了|已恢复|欠费|已过期|被.{0,6}回收|\b(?:is|are|went) (?:down|offline|unavailable|deprecated)\b|\bno longer (?:available|works|supported)\b|\b(?:has|have) been (?:shut down|decommissioned|retired)\b|\bis back (?:up|online)\b|\bout of (?:credits|quota)\b)/i
+const STRONG_CORRECTION_PATTERN =
+  /(不对|错了|弄错|搞错|理解错|理解反|我说的是|我指的是|不是让你|没让你|又在重复|不要|别再|禁止|\b(?:wrong|incorrect|i meant|don'?t|do not|never)\b)/i
 
 const STATUS_REPORT_MIN_CHARS = 12
 
@@ -134,6 +159,10 @@ const USER_PREFERENCE_PATTERNS: RegExp[] = [
   /(先给(出)?(方案|计划)|同意后才(能)?执行|不要直接执行|给出方案，不要执行)/,
   /(由我(来)?执行|人工审批|找我确认|要我来同意)/,
   /(以后都|默认用|永远不要|统一使用|请先使用虚拟环境|不要污染全局)/,
+  /\b(?:(?:reply|answer|respond|write|speak) in (?:english|chinese)|use (?:english|chinese))\b/i,
+  /\b(?:(?:give me |show me |propose )?(?:a )?(?:plan|proposal) first|(?:wait )?until i (?:approve|confirm|agree)|only after i (?:approve|confirm|agree)|don'?t (?:execute|run|apply) (?:it |anything )?(?:directly|right away))\b/i,
+  /\b(?:i(?:'ll| will) run (?:it|them|the commands?)(?: myself)?|ask me (?:first|before)|(?:needs?|wait for) my (?:approval|confirmation))\b/i,
+  /\b(?:from now on|going forward|by default,? use|always use|never use|use a virtual ?env|don'?t pollute the global)\b/i,
 ]
 
 /**
@@ -145,11 +174,16 @@ const PROJECT_FACT_PATTERNS: RegExp[] = [
   /(不是\s*git\s*仓库|不能用\s*git)/i,
   /(这个目录是|仓库位于|项目根目录|配置文件在|运行命令是|启动命令是|虚拟环境在)/,
   /(必须使用\s*(?:uv|pnpm|yarn|bun|venv|docker)|只能通过\s*\S+\s*访问)/i,
+  /\b(?:not a git repo(?:sitory)?|can'?t use git)\b/i,
+  /\bthe (?:repo|repository|project root|config(?:uration)? file|virtual ?env|venv) (?:is|lives) (?:at|in|under)\b|\bthe (?:start|run|build|test) command is\b/i,
+  /\b(?:must|always) use (?:uv|pnpm|yarn|bun|venv|docker)\b|\bonly (?:accessible|reachable) (?:via|through)\b/i,
 ]
 
 /** Explicit prohibition patterns (used to catch interrupted tool calls even with "继续，" or "？"). */
-const PROHIBITION_DIRECTIVE_PATTERN =
-  /(不要|别|禁止|严禁|不能|不许|不可|勿|不得|切勿|千万别|千万不要)\s*[^\s，。；！？!?]{1,20}/
+const PROHIBITION_DIRECTIVE_PATTERN = new RegExp(
+  `(?:不要|别|禁止|严禁|不能|不许|不可|勿|不得|切勿|千万别|千万不要)\\s*[^\\s，。；！？!?]{1,20}|${EN_PROHIBITION.source}`,
+  'i',
+)
 
 /**
  * Classify a human `user/message` (either following an `aborted`/`interrupted` turn,
@@ -216,7 +250,7 @@ export function classifyHumanUserMessage(
   }
 
   const normalizedLower = trimmed.toLowerCase().replace(/[。！!，,？?\s]+$/g, '')
-  if (CONTINUATION_EXACT.has(normalizedLower) || /^继续[，,]/.test(trimmed)) {
+  if (CONTINUATION_EXACT.has(normalizedLower) || /^继续[，,]/.test(trimmed) || /^(?:continue|go on|ok|okay|yes)[,，]\s*/i.test(trimmed)) {
     const hasPref = USER_PREFERENCE_PATTERNS.some(p => p.test(trimmed))
     const hasFact = PROJECT_FACT_PATTERNS.some(p => p.test(trimmed))
     const hasProhibition = PROHIBITION_DIRECTIVE_PATTERN.test(trimmed)
@@ -275,7 +309,8 @@ export function classifyHumanUserMessage(
   if (
     afterAbortedTurn &&
     trimmed.length <= 120 &&
-    /(不要|别|不是|不能|不许|不可|勿|不得|不对|错了|还是|应该|改用|换成|我说的是|我指的是|而是|先|停|跳过|重复|禁止|必须)/.test(trimmed)
+    (/(不要|别|不是|不能|不许|不可|勿|不得|不对|错了|还是|应该|改用|换成|我说的是|我指的是|而是|先|停|跳过|重复|禁止|必须)/.test(trimmed) ||
+      /\b(?:don'?t|do not|not|never|instead|rather|should|switch to|use|i meant|skip|stop|first|must|wrong)\b/i.test(trimmed))
   ) {
     return {
       kind: 'correction',

@@ -7,8 +7,11 @@
  *   so this is the strongest signal. Repeats are usually near-verbatim (copied requirement lists,
  *   the same instruction typed again), which character-bigram overlap catches reliably.
  * - `user_statement`: a clause that explicitly asks for lasting behavior ("记住 / 以后 / 每次都 /
- *   一律 / 默认"). Plain declaratives are not evolved on their own (cost); if they matter they
- *   come back as repeats.
+ *   一律 / 默认", or "from now on / every time / always use / remember to"). Plain declaratives
+ *   are not evolved on their own (cost); if they matter they come back as repeats.
+ *
+ * Chinese clauses are compared by character bigrams; English clauses by word bigrams, since
+ * letter pairs ("th", "in") are shared by almost any two English sentences.
  *
  * The statement index (`<rsiDir>/statements/<sessionId>.jsonl`, one small file per session)
  * holds redacted user text and is gitignored; it never leaves the machine except inside
@@ -38,6 +41,9 @@ const MAX_CLAUSE_CHARS = 200
 /** Share of the shorter clause's bigrams found in the other clause. */
 export const REPEAT_SIMILARITY = 0.7
 const EXPLICIT_LASTING = /(记住|以后|今后|往后|每次都|一律|永远|默认(用|使用|都)|统一(用|使用)|不要再|别再|下次)/
+/** English lasting requests; bare "always" / "never" only count before an action ("it always fails" does not). */
+const EXPLICIT_LASTING_EN =
+  /\b(?:from now on|going forward|in (?:the )?future|every time|each time|next time|by default|as a rule|remember (?:to|that)|(?:always|never) (?:use|run|ask|check|read|write|reply|answer|respond|keep|do|make|add|commit|push|test|put|start|include|show|call|edit|change|delete|install)|(?:don'?t|do not) \w+(?: \w+){0,4} again)\b|^\s*(?:please\s+)?remember\b/i
 /** Subagent briefs, voice wrappers and other machine-written prompts are not the user's words. */
 const MACHINE_PROMPT = /^(你是 |\[语音助手派活\]|You are being used to benchmark)/
 
@@ -45,9 +51,20 @@ function normalize(text: string): string {
   return text.toLowerCase().replace(/[\s`*_#>\-，。、；：:,.;()（）「」“”"'!！?？\[\]【】]/g, '')
 }
 
+/** Mostly Latin script: fewer than 2 CJK characters. */
+function isLatinText(text: string): boolean {
+  return (text.match(/[\u4e00-\u9fff]/g) ?? []).length < 2
+}
+
 function bigrams(text: string): Set<string> {
-  const s = normalize(text)
   const g = new Set<string>()
+  if (isLatinText(text)) {
+    const words = text.toLowerCase().match(/[a-z0-9]+(?:'[a-z]+)?/g) ?? []
+    if (words.length === 1) g.add(words[0]!)
+    for (let i = 0; i < words.length - 1; i++) g.add(`${words[i]} ${words[i + 1]}`)
+    return g
+  }
+  const s = normalize(text)
   for (let i = 0; i < s.length - 1; i++) g.add(s.slice(i, i + 2))
   return g
 }
@@ -64,7 +81,7 @@ export function clauseSimilarity(a: string, b: string): number {
 /** Split a user message into candidate clauses: lines, sentences and numbered items. */
 export function splitClauses(message: string): string[] {
   return message
-    .split(/\r?\n|(?<=[。！!；;])|\s(?=\d+[.、)]\s*)/)
+    .split(/\r?\n|(?<=[。！!；;])|(?<=[a-z][.?])\s+(?=[A-Z])|\s(?=\d+[.、)]\s*)/)
     .map(c => c.replace(/^\s*(\d+[.、)]|[-*•])\s*/, '').trim())
     .filter(c => c.length >= MIN_CLAUSE_CHARS && c.length <= MAX_CLAUSE_CHARS)
 }
@@ -215,7 +232,7 @@ export function buildStatementEpisodes(
         failedAction: { toolName: 'assistant_turn', args: {}, userFeedback: st.text },
         meta: { repeatSessions: sessions.size, crossProject: projects.size > 1, canonicalStatement: first.text },
       })
-    } else if (EXPLICIT_LASTING.test(st.text)) {
+    } else if (EXPLICIT_LASTING.test(st.text) || EXPLICIT_LASTING_EN.test(st.text)) {
       episodes.push({
         ...base,
         episodeId: `${st.sessionId}#stmt-${shortHash(st.text)}`,

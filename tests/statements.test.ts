@@ -67,6 +67,25 @@ describe('repeat detection', () => {
     assert.deepEqual(buildStatementEpisodes(st, []).map(e => e.signalType), ['user_statement'])
   })
 
+  it('detects English lasting requests, but not plain observations', () => {
+    const lasting = extractUserStatements(session('s1', 1, ['From now on, always run the linter before committing.']))
+    assert.deepEqual(buildStatementEpisodes(lasting, []).map(e => e.signalType), ['user_statement'])
+    const observation = extractUserStatements(session('s2', 1, ['The build always fails on the CI runners today.']))
+    assert.deepEqual(buildStatementEpisodes(observation, []).map(e => e.signalType), [])
+  })
+
+  it('detects English repeats by word bigrams without matching unrelated sentences', () => {
+    const a = extractUserStatements(session('e1', 1000, ['Run the unit tests before you commit any change.']))
+    const b = extractUserStatements(session('e2', 2000, ['Please run the unit tests before you commit any change.']))
+    assert.equal(buildStatementEpisodes(b, a).filter(e => e.signalType === 'user_repeat').length, 1)
+    const c = extractUserStatements(session('e3', 3000, ['Please update the readme with the new install steps.']))
+    assert.equal(buildStatementEpisodes(c, a).filter(e => e.signalType === 'user_repeat').length, 0)
+  })
+
+  it('splits English sentences into clauses', () => {
+    assert.deepEqual(splitClauses('Use pnpm for installs. Never use npm here.'), ['Use pnpm for installs.', 'Never use npm here.'])
+  })
+
   it('replaces a session in the index on re-extraction', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-stmt-'))
     try {

@@ -120,15 +120,15 @@ export function computeNormalizedErrorFeature(ep: FrictionEpisode): string {
     case 'user_correction': {
       if (ep.meta?.preferenceCandidateKind === 'user_preference') {
         const fb = (ep.failedAction.userFeedback ?? '').trim()
-        if (/计划|方案|同意|确认/.test(fb)) return 'user_pref:plan_before_execute'
-        if (/中文|语言|english/i.test(fb)) return 'user_pref:language_style'
-        if (/不要开始|先回答|只回答/.test(fb)) return 'user_pref:answer_before_coding'
+        if (/计划|方案|同意|确认|\b(?:plan|proposal|approve|confirm)/i.test(fb)) return 'user_pref:plan_before_execute'
+        if (/中文|语言|english|chinese|language/i.test(fb)) return 'user_pref:language_style'
+        if (/不要开始|先回答|只回答|\b(?:just answer|answer first|only answer)\b/i.test(fb)) return 'user_pref:answer_before_coding'
         return 'user_pref:general_workflow'
       }
       // Project-level user corrections: group by project + rough topic so each project gets consolidated domain facts
       const fb = (ep.failedAction.userFeedback ?? '').trim()
       if (/团队|team|subagent|子代理|agent/i.test(fb)) return 'domain_correction:agent_team_workflow'
-      if (/docker|ecs|服务器|部署|端口|ssh/i.test(fb)) return 'domain_correction:infra_deployment'
+      if (/docker|ecs|服务器|部署|端口|ssh|\b(?:server|deploy|deployment|port|host)\b/i.test(fb)) return 'domain_correction:infra_deployment'
       return 'domain_correction:project_requirement'
     }
 
