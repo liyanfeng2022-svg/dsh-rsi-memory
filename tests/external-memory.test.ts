@@ -113,13 +113,13 @@ describe('external memory reading rules', () => {
         '{"type":"entity","name":"db","entityType":"service","observations":["token: sk-abcdefghijklmnopqrstuvwxyz123456"]}',
         'broken line',
         '',
-        '{"type":"entity","name":"ok","entityType":"fact","observations":["部署机是 10122 端口"]}',
+        '{"type":"entity","name":"ok","entityType":"fact","observations":["部署机是 8022 端口"]}',
       ].join('\n'))
 
       const sources = readExternalMemory({ scope: 'user', homeDir: home, mcpMemoryFile: mcp })
       const mcpSource = sources.find(s => s.kind === 'mcp-memory')!
       assert.ok(mcpSource, 'MCP source is present')
-      assert.match(mcpSource.text, /- \[fact\] ok: 部署机是 10122 端口/)
+      assert.match(mcpSource.text, /- \[fact\] ok: 部署机是 8022 端口/)
       assert.equal(mcpSource.text.includes('sk-abcdefghijklmnopqrstuvwxyz123456'), false, 'MCP secret is redacted')
       assert.equal(mcpSource.text.includes('broken line'), false)
 
@@ -186,7 +186,7 @@ describe('rsi:external report', () => {
     const projectRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-ext-projroot-'))
     try {
       writeIf(path.join(home, '.dsh'), 'AGENTS.md', '- 改动前先给出方案，经用户确认后再执行。')
-      writeIf(projectRoot, 'AGENTS.md', '- 本项目部署机是 10122 端口。')
+      writeIf(projectRoot, 'AGENTS.md', '- 本项目部署机是 8022 端口。')
 
       initRsiRepo(rsiDir)
       writeIf(path.join(rsiDir, 'user'), 'preferences.md', '## User Preferences\n\n- 先给出方案，经用户确认后再执行改动。\n')
@@ -194,7 +194,7 @@ describe('rsi:external report', () => {
       // Register the project so the report can resolve its root.
       const projKey = 'ext-proj'
       writeIf(path.join(rsiDir, 'projects', projKey), 'meta.json', JSON.stringify({ key: projKey, root: projectRoot, kind: 'directory', createdAt: '2026-10-29T00:00:00Z' }))
-      writeIf(path.join(rsiDir, 'projects', projKey), '1_declarative_memory.md', '- 本项目部署机是 10122 端口。')
+      writeIf(path.join(rsiDir, 'projects', projKey), '1_declarative_memory.md', '- 本项目部署机是 8022 端口。')
 
       const report = buildExternalReport(rsiDir, home)
       const userScope = report.scopes.find(s => s.scope === 'user')!
@@ -498,7 +498,7 @@ describe('review-fix 4: MCP entity ordering', () => {
         '{"type":"entity","name":"监控数据中转与分析平台项目","entityType":"项目","observations":["obs a","obs b"]}',
         '{"type":"entity","name":"user-principle-fact-based-answers","entityType":"user_preference","observations":["回答要有事实依据"]}',
         '{"type":"entity","name":"工作铁律:计划先行","entityType":"铁律","observations":["先方案后执行"]}',
-        '{"type":"entity","name":"plain-fact","entityType":"事实","observations":["端口 10122"]}',
+        '{"type":"entity","name":"plain-fact","entityType":"事实","observations":["端口 8022"]}',
       ].join('\n'))
       const sources = readExternalMemory({ scope: 'user', homeDir: home, mcpMemoryFile: mcp })
       const mcpSource = sources.find(s => s.kind === 'mcp-memory')!

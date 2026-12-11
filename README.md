@@ -20,18 +20,20 @@ DeepSeek Harness（dsh）的自进化记忆与护栏插件：**会话中只读�
 
 ## 安装
 
-```bash
-dsh plugin --profile web add dsh-rsi-memory
-```
+需要 Node.js 22.19+ 或 24+，以及 dsh 0.2.0-rc.2 及以上版本。
 
-从本地仓库安装：
+目前尚未发布到 npm，请从源码安装：
 
 ```bash
+git clone https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git
+cd dsh-rsi-memory
 npm install && npm run build
-dsh plugin --profile web add link:/path/to/dsh-rsi-memory
+dsh plugin --profile web add link:$(pwd)
 ```
 
-安装后重启 `dsh` 即可生效。
+安装后重启 `dsh` 即可生效。更新时执行 `git pull && npm run build`，然后重启 `dsh`。
+
+发布到 npm 之后，也可以直接执行 `dsh plugin --profile web add dsh-rsi-memory` 安装。
 
 ---
 
@@ -102,10 +104,31 @@ npm run rsi:report -- --rsi-dir ~/.dsh/rsi
 
 ## 隐私与安全边界
 
+- **会话片段会发送给模型**：提议和审核记忆时，脱敏后的会话片段（你的原话、工具调用参数、报错）会发送给你在 dsh 中配置的模型服务商，不会发往任何其他地方；
+- **记忆里可能包含环境信息**：例如主机地址、SSH 用户名、目录路径。这些内容只保存在本机 `~/.dsh/rsi/` 中，注入到相关会话的系统提示里，也会随会话一起发送给模型服务商。不想保留的条目，可以用 `/rsi-forget` 删除；
 - 绝不读取 `~/.dsh/.credentials.yaml`，也不向磁盘写入任何 API Key 或明文凭证；
-- 所有提取的摩擦样本、审计日志与守卫命中记录落盘前均经过敏感信息脱敏；
+- 所有提取的摩擦样本、审计日志与守卫命中记录落盘前均经过敏感信息脱敏（脱敏基于规则匹配，不能保证覆盖所有格式的敏感信息）；
 - 所有不可信会话数据在提议 prompt 中使用 `<untrusted_episode_data>` 隔离，禁止注入提权或削弱安全护栏；
 - 记忆完全隔离在 `~/.dsh/rsi/` 中，绝不修改你的业务仓库或其 git 状态。
+
+---
+
+## 开发
+
+```bash
+npm install
+npm test            # 单元测试
+npm run typecheck   # 类型检查
+```
+
+集成测试和集成类型检查需要本机有 deepseek-harness（dsh）源码，默认位置是 `~/deepseek-harness`，其他位置请设置 `DSH_ROOT`：
+
+```bash
+npm run typecheck:integration   # 先根据 dsh 源码生成 tsconfig.integration.json
+npm run test:integration
+```
+
+`npm run rsi:bench` 是实验性的离线评测，回放式 benchmark 已停用，结果不作为效果依据；效果请以 `npm run rsi:report` 的复发率报告为准。
 
 ---
 

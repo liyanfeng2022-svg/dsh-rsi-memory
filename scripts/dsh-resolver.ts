@@ -3,7 +3,9 @@
  * directly against a local `deepseek-harness` checkout using `node --experimental-transform-types`.
  *
  * Usage:
- *   node --experimental-transform-types --import ./experiments/dsh-resolver.ts ./experiments/loader-experiment.ts
+ *   node --experimental-transform-types --import ./scripts/dsh-resolver.ts <script.ts>
+ *
+ * Set `DSH_ROOT` when the checkout is not at `~/deepseek-harness`.
  */
 
 import * as fs from 'node:fs'

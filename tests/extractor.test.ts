@@ -98,7 +98,7 @@ describe('noise-filter (P0 #1, P1 #8, P1 #11)', () => {
     assert.equal(tmpIntent.isTempScriptExecution, true)
 
     // Unrelated ssh commands must NOT match
-    const sshMatch = matchAndDeriveCommandRetry("ssh oc17 'grep foo /var/log/a.log'", 1, "ssh oc17 'ls -la /var/log'")
+    const sshMatch = matchAndDeriveCommandRetry("ssh build-host 'grep foo /var/log/a.log'", 1, "ssh build-host 'ls -la /var/log'")
     assert.equal(sshMatch.isSameIntentRetry, false)
 
     // Genuine wrapper change on same target MUST match and derive callPattern
@@ -373,6 +373,27 @@ describe('signals, redaction & episode-builder (P0 #2, #3, #4, P1 #9, #10, #12)'
     assert.equal(episodes[0]!.signalType, 'edit_unread')
     assert.equal(episodes[0]!.snapshotSeq, 10)
     assert.equal(episodes[0]!.meta?.parallelCallCount, 2)
+  })
+
+  it('excludes MCP status-polling tools from repeat reminders but keeps other MCP tools', () => {
+    const repeatSession = (toolName: string): ParsedSessionV4 => ({
+      filePath: '/tmp/mock/session.v4.jsonl',
+      projectDirName: '--tmp-mock--',
+      header: { type: 'session', version: 4, id: `session-${toolName}`, createdAt: 1790000000000, cwd: '/tmp/mock-project', isSeeded: false, delegationDepth: 0 },
+      inheritedCutoffSeq: -1,
+      events: [
+        { type: 'tool/call', seq: 20, time: 1010, data: { turn: 1, step: 1, callId: 'call_1', name: toolName, arguments: JSON.stringify({ id: 'r1' }) } },
+        {
+          type: 'user/message',
+          seq: 21,
+          time: 1011,
+          data: { source: { kind: 'repeat-tool-reminder' }, content: [{ type: 'text', text: `<system-reminder>Repeated ${toolName}</system-reminder>` }] },
+        },
+      ],
+    })
+    assert.equal(buildEpisodesFromSession(repeatSession('mcp__reports__check_run')).length, 0)
+    assert.equal(buildEpisodesFromSession(repeatSession('mcp__jobs__get_status')).length, 0)
+    assert.equal(buildEpisodesFromSession(repeatSession('mcp__reports__start_analysis')).length, 1)
   })
 
   it('keeps parent and child sessions in the same corpus split and extracts regression pool only from dev (P0 #5)', () => {

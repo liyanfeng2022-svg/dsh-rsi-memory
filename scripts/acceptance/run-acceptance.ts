@@ -3,7 +3,7 @@
  *
  * Usage:
  *   export DSH_RSI_DIR="$HOME/dsh-rsi-acceptance"
- *   node --experimental-transform-types --import ./experiments/dsh-resolver.ts scripts/acceptance/run-acceptance.ts
+ *   node --experimental-transform-types --import ./scripts/dsh-resolver.ts scripts/acceptance/run-acceptance.ts
  *
  * Boots the real dsh host with `--patch /path/to/dsh-rsi-memory/cordis.patch.yml`,
  * exercises A1 through A8 against `$DSH_RSI_DIR`, and runs `inspect-session.ts`

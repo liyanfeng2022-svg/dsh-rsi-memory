@@ -63,7 +63,7 @@ describe('repeat detection', () => {
   })
 
   it('marks explicit lasting requests as user_statement', () => {
-    const st = extractUserStatements(session('s1', 1, ['以后这种美股分析一定要调用 tradingagent 来跑']))
+    const st = extractUserStatements(session('s1', 1, ['以后这类分析一定要调用 report-runner 来跑']))
     assert.deepEqual(buildStatementEpisodes(st, []).map(e => e.signalType), ['user_statement'])
   })
 

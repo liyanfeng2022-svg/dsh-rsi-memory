@@ -468,7 +468,7 @@ describe('Stage 2.3 & 2.4: Scoped Proposer & L0 Static Check', () => {
 describe('L0 signature rule', () => {
   const base = { op: 'append', rationale: '理由', evidenceEpisodeIds: ['s#ep-1'] }
   it('accepts memory patches without a signature but requires one for guards', () => {
-    assert.equal(validateProposedPatchL0({ ...base, scope: 'domain', target: '1_declarative_memory.md', content: '- 部署机是 10122' }, { projectKey: 'p-1' }).valid, true)
+    assert.equal(validateProposedPatchL0({ ...base, scope: 'domain', target: '1_declarative_memory.md', content: '- 部署机是 8022' }, { projectKey: 'p-1' }).valid, true)
     assert.equal(validateProposedPatchL0({ ...base, scope: 'invariant', target: 'guardrails.md', content: '- 改前先读' }).valid, true)
     const guard = validateProposedPatchL0({
       ...base,

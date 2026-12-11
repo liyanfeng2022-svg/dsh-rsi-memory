@@ -65,8 +65,14 @@ const POLLING_TOOLS_EXCLUDED_FROM_REPEAT_REMINDER = new Set([
   'list_agents',
   'team_task_list',
   'team_task_get',
-  'mcp__tradingagents__check_run',
 ])
+
+/** MCP status-polling tools (e.g. `mcp__<server>__check_run`), named by their action suffix. */
+const MCP_POLLING_TOOL = /^mcp__.+__(?:check_run|check_status|get_status|poll(?:_[a-z]+)*)$/
+
+function isPollingTool(name: string): boolean {
+  return POLLING_TOOLS_EXCLUDED_FROM_REPEAT_REMINDER.has(name) || MCP_POLLING_TOOL.test(name)
+}
 
 function parseJsonSafe(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw
@@ -302,7 +308,7 @@ export function buildEpisodesFromSession(
           break
         }
       }
-      if (prevCall && !POLLING_TOOLS_EXCLUDED_FROM_REPEAT_REMINDER.has(prevCall.name)) {
+      if (prevCall && !isPollingTool(prevCall.name)) {
         episodes.push({
           sessionId: session.header.id,
           episodeId: nextEpisodeId(),
