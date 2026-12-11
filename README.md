@@ -4,6 +4,8 @@ DeepSeek Harness（dsh）的自进化记忆与护栏插件：**会话中只读�
 
 装好即可使用，无需额外 API Key（直接复用 dsh 已配置的模型与凭证），不污染你的业务仓库。
 
+> 这是兼容 DeepSeek Harness 的社区插件，并非 DeepSeek 官方项目，也未获得其背书。
+
 ---
 
 ## 与同类 Agent 记忆插件的区别
