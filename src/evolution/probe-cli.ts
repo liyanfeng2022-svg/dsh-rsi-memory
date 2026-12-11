@@ -7,7 +7,7 @@
  */
 
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { DEFAULT_STAGING_RSI_DIR, resolveDshRoot, runInHost } from './propose-cli.ts'
 
 export interface ProbeCliArgs {
@@ -43,8 +43,7 @@ export function parseProbeCliArgs(argv: string[]): ProbeCliArgs {
   return args
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const args = parseProbeCliArgs(process.argv.slice(2))
   runInHost(args.dshRoot, './host-probe-runner.ts', 'rsi-probe', { args })
     .then(code => {

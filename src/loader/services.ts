@@ -1,3 +1,22 @@
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+/**
+ * Returns true when the current module is executed directly as a CLI entrypoint,
+ * including when invoked through a symlink (e.g. `node_modules/.bin` or linked plugins).
+ */
+export function isDirectCliExecution(metaUrl: string, argv1: string | undefined = process.argv[1]): boolean {
+  if (!argv1) return false
+  const resolved = path.resolve(argv1)
+  if (metaUrl === pathToFileURL(resolved).href) return true
+  try {
+    return metaUrl === pathToFileURL(fs.realpathSync(resolved)).href
+  } catch {
+    return false
+  }
+}
+
 /**
  * Scoped service lookup for `agent.ctx` and optional `workingDirectory` resolution.
  *

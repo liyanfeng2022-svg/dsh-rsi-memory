@@ -256,7 +256,7 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         'rsi:pending-notice',
       ])
       assert.equal(appliedSkillProvider, true)
-      assert.deepEqual(appliedCommands, ['rsi-remember', 'rsi-memory', 'rsi-forget', 'rsi-review', 'rsi-approve', 'rsi-reject'])
+      assert.deepEqual(appliedCommands, ['rsi-remember', 'rsi-memory', 'rsi-forget', 'rsi-diag', 'rsi-review', 'rsi-approve', 'rsi-reject'])
       handle.skillProvider.dispose()
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })

@@ -159,11 +159,22 @@ export function resolveProjectKey(
   const resolvedCwd = safeRealpath(cwd)
   const resolvedHome = safeRealpath(homeDir)
 
-  // Rule 3: home directory or filesystem root -> null (only invariant memory applies)
+  // Rule 3: home directory, filesystem root, OS temp root, or transient probe dirs -> null
+  const resolvedTmp = safeRealpath(os.tmpdir())
+  const baseName = path.basename(resolvedCwd)
+  const inTmpDir =
+    resolvedCwd === resolvedTmp ||
+    resolvedCwd === '/tmp' ||
+    resolvedCwd === '/var/tmp' ||
+    ((resolvedCwd.startsWith(`${resolvedTmp}${path.sep}`) ||
+      resolvedCwd.startsWith('/tmp/') ||
+      resolvedCwd.startsWith('/var/tmp/')) &&
+      /^dsh-probe-/i.test(baseName))
   if (
     resolvedCwd === '/' ||
     resolvedCwd === resolvedHome ||
-    path.parse(resolvedCwd).root === resolvedCwd
+    path.parse(resolvedCwd).root === resolvedCwd ||
+    inTmpDir
   ) {
     return null
   }

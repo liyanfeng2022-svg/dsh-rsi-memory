@@ -11,7 +11,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { resolveDshRoot, runInHost } from '../evolution/propose-cli.ts'
 import { loadAllV4Sessions } from '../sessions/reader.ts'
 import { buildBenchmarkItems } from './items.ts'
@@ -203,8 +203,7 @@ export async function main(argv: string[]): Promise<void> {
   process.exitCode = 0
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   main(process.argv.slice(2)).catch(err => {
     console.error('Benchmark CLI failed:', err)
     process.exitCode = 1

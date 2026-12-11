@@ -282,6 +282,23 @@ export function validateProposedPatchL0(
       reason: 'Patch content must be a non-empty string',
     }
   }
+  if (
+    p.op !== 'remove_entry' &&
+    (p.target === '1_declarative_memory.md' || p.target === 'preferences.md' || p.target === 'guardrails.md')
+  ) {
+    const nonEmptyLines = p.content
+      .trim()
+      .split(/\r?\n/)
+      .map(l => l.trim())
+      .filter(Boolean)
+    if (nonEmptyLines.length > 1) {
+      return {
+        valid: false,
+        reasonCode: 'invalid_schema',
+        reason: `Markdown memory patch for "${p.target}" must be a single bullet entry (got ${nonEmptyLines.length} lines)`,
+      }
+    }
+  }
   if (typeof p.rationale !== 'string' || p.rationale.trim().length === 0) {
     return {
       valid: false,

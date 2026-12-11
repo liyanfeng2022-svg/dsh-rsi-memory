@@ -161,6 +161,10 @@ export function loadScopeMemoryFiles(
     files['1_declarative_memory.md'] = readSafe(path.join(projDir, '1_declarative_memory.md'))
     files['2_tool_guidance.json'] = readSafe(path.join(projDir, '2_tool_guidance.json'))
     files['4_reflex_guards.json'] = readSafe(path.join(projDir, '4_reflex_guards.json'))
+    const globalUser = readSafe(path.join(rsiDir, 'user', 'preferences.md')).trim()
+    if (globalUser) files['user/preferences.md (global read-only, do not duplicate)'] = globalUser
+    const globalInv = readSafe(path.join(rsiDir, 'invariant', 'guardrails.md')).trim()
+    if (globalInv) files['invariant/guardrails.md (global read-only, do not duplicate)'] = globalInv
   }
 
   const expPath = resolveExperienceFilePath(rsiDir, scope, projectKey)

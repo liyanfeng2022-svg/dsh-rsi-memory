@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { loadAllV4Sessions } from '../sessions/reader.ts'
 import { enqueuePendingPatch } from '../commands/approve.ts'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
@@ -38,8 +38,7 @@ function currentSummaries(rsiDir: string, sessionsRoot: string): SessionSummary[
   })
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const argv = process.argv.slice(2)
   const arg = (name: string) => {
     const i = argv.indexOf(name)

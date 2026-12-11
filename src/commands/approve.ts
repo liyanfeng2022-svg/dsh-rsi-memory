@@ -154,6 +154,13 @@ export function enqueuePendingPatch(
   const pendingPath = resolvePendingFilePath(rsiDir, patch.scope, projectKey, id)
   fs.mkdirSync(path.dirname(pendingPath), { recursive: true })
   fs.writeFileSync(pendingPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8')
+  // Clear any stale gate marker for this patch ID so re-proposed clusters are gated afresh.
+  const staleGateMarker = path.join(rsiDir, 'gate', `${id}.json`)
+  try {
+    if (fs.existsSync(staleGateMarker)) fs.unlinkSync(staleGateMarker)
+  } catch {
+    // ignore
+  }
   return record
 }
 

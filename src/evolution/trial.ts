@@ -25,6 +25,15 @@ export interface TrialDecision {
   reason: string
 }
 
+/**
+ * Coarse catch-all topic buckets shared by many unrelated business requirements.
+ * An uptick in such a bucket cannot be attributed to one specific memory entry, so it
+ * must not trigger automatic trial rollback of unrelated rules.
+ */
+function isBroadBucketTopic(topicKey: string): boolean {
+  return topicKey.endsWith('|domain_correction:project_requirement')
+}
+
 export function evaluateTrials(rsiDir: string, sessions: readonly SessionFriction[], now: Date = new Date()): TrialDecision[] {
   const settled = new Set(readAdoptionEvents(rsiDir).map(e => e.patchId))
   const open = activeAdoptions(rsiDir).filter(a => !settled.has(a.patchId))
@@ -36,6 +45,14 @@ export function evaluateTrials(rsiDir: string, sessions: readonly SessionFrictio
       return { adoption: e.adoption, action: 'wait' as const, reason: `合入后 ${n}/${TRIAL_MIN_SESSIONS} 个会话` }
     }
     if (e.verdict === '变差') {
+      const topics = e.adoption.topicKeys ?? []
+      if (topics.length > 0 && topics.every(isBroadBucketTopic)) {
+        return {
+          adoption: e.adoption,
+          action: 'keep' as const,
+          reason: `泛主题归因（project_requirement）不触发自动撤销，保留供人工复查（${e.before.affectedSessions}/${e.before.sessions} → ${e.after.affectedSessions}/${e.after.sessions}）`,
+        }
+      }
       return {
         adoption: e.adoption,
         action: 'rollback' as const,

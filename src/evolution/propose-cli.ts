@@ -26,6 +26,7 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { execFileSync, spawn } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { stringify as stringifyYaml } from 'yaml'
 import { enqueuePendingPatch, listPendingPatches } from '../commands/approve.ts'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
@@ -674,8 +675,7 @@ export function runHostBatchPropose(args: BatchProposeArgs): Promise<number> {
   return runInHost(args.dshRoot, './host-batch-runner.ts', 'rsi-batch-propose', { args: { ...args, mode: 'host' } })
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const args = parseBatchProposeArgs(process.argv.slice(2))
   const run = args.mode === 'host'
     ? runHostBatchPropose(args).then(code => {

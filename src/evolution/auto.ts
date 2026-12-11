@@ -32,6 +32,7 @@ import { ensureProjectDir, initRsiRepo, readProjectMeta } from '../loader/rsi-re
 import type { ParsedSessionV4 } from '../sessions/reader.ts'
 import { listSessionLogFiles, loadAllV4Sessions, readSessionV4File } from '../sessions/reader.ts'
 import type { FrictionEpisode, PendingPatchRecord } from '../types.ts'
+import { readAdoptions } from './adoption.ts'
 import type { RsiBudgetConfig } from './budget.ts'
 import { checkBudgetAllowance, recordTokenConsumption } from './budget.ts'
 import type { ExternalMemorySource } from './external-memory.ts'
@@ -217,10 +218,10 @@ export async function gatePendingPatch(
   now: () => Date = () => new Date(),
   externalMemory: ExternalMemorySource[] = [],
 ): Promise<{ action: 'human' | 'approved' | 'rejected' | 'deferred'; review?: ReviewOutput }> {
-  const mark = (data: unknown) => {
+  const mark = (data: Record<string, unknown>) => {
     const file = gateMarkerPath(rsiDir, record.id)
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
+    fs.writeFileSync(file, `${JSON.stringify({ patchCreatedAt: record.createdAt, ...data }, null, 2)}\n`, 'utf8')
   }
   if (GUARD_TARGETS.has(record.patch.target)) {
     mark({ action: 'human', at: now().toISOString() })
@@ -250,7 +251,21 @@ export async function gatePendingPatch(
     return { action: 'human' }
   }
   const target = resolvePatchTargetFilePath(rsiDir, record.patch, record.projectKey)
-  const existingMemory = target && fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : ''
+  const targetMemory = target && fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : ''
+  const existingParts: string[] = [targetMemory.trim() || '（空）']
+  if (record.patch.scope === 'domain') {
+    const userPrefsPath = path.join(rsiDir, 'user', 'preferences.md')
+    if (fs.existsSync(userPrefsPath)) {
+      const text = fs.readFileSync(userPrefsPath, 'utf8').trim()
+      if (text) existingParts.push(`[全局 user/preferences.md，仅作去重与防冲突参考]\n${text}`)
+    }
+    const invGuardsPath = path.join(rsiDir, 'invariant', 'guardrails.md')
+    if (fs.existsSync(invGuardsPath)) {
+      const text = fs.readFileSync(invGuardsPath, 'utf8').trim()
+      if (text) existingParts.push(`[全局 invariant/guardrails.md，仅作去重与防冲突参考]\n${text}`)
+    }
+  }
+  const existingMemory = existingParts.join('\n\n')
   const review = await reviewPatch(
     {
       id: record.id,
@@ -325,9 +340,34 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
   let cycle: Promise<void> | null = null
 
   gateNew = async () => {
-    for (const { record } of listPendingPatches(rsiDir)) {
+    const adopted = readAdoptions(rsiDir)
+    for (const { record, filePath } of listPendingPatches(rsiDir)) {
       if (disposed) return
-      if (fs.existsSync(gateMarkerPath(rsiDir, record.id))) continue
+      // Clean up stale pending files whose exact patch was already approved and adopted.
+      const alreadyAdopted = adopted.some(
+        a =>
+          a.patchId === record.id &&
+          a.target === record.patch.target &&
+          (a.content?.trim() === record.patch.content.trim() ||
+            a.contentPreview.trim() === record.patch.content.trim().slice(0, 200)),
+      )
+      if (alreadyAdopted) {
+        try {
+          fs.unlinkSync(filePath)
+        } catch {
+          // ignore
+        }
+        continue
+      }
+      const markerFile = gateMarkerPath(rsiDir, record.id)
+      if (fs.existsSync(markerFile)) {
+        try {
+          const marker = JSON.parse(fs.readFileSync(markerFile, 'utf8')) as { patchCreatedAt?: string }
+          if (!marker.patchCreatedAt || marker.patchCreatedAt === record.createdAt) continue
+        } catch {
+          continue
+        }
+      }
       if (!checkBudgetAllowance(rsiDir, undefined, budget, now()).allowed) return
       try {
         await gatePendingPatch(

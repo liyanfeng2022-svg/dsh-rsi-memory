@@ -8,11 +8,10 @@
 
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { resolveDshRoot, runInHost } from './propose-cli.ts'
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const argv = process.argv.slice(2)
   const arg = (n: string) => {
     const i = argv.indexOf(n)

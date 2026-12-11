@@ -8,7 +8,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
 import { loadAllV4SessionsWithReport } from '../sessions/reader.ts'
 import { buildCorpusSplit } from './corpus.ts'
@@ -88,8 +88,7 @@ export function runStage0Analysis(options?: {
 }
 
 // Run when invoked directly as CLI (using pathToFileURL to handle spaces/non-ASCII paths safely, P2)
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const args = process.argv.slice(2)
   let outDir: string | undefined
   for (let i = 0; i < args.length; i++) {

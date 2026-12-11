@@ -10,7 +10,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { listPendingPatches } from '../commands/approve.ts'
 import { runBacktest } from './backtest.ts'
 import { DEFAULT_STAGING_RSI_DIR } from './propose-cli.ts'
@@ -56,8 +56,7 @@ export function runReviewCli(args: ReviewCliArgs): { htmlPath: string; backtestP
   return { htmlPath, backtestPath, patchCount: items.length }
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const out = runReviewCli(parseReviewCliArgs(process.argv.slice(2)))
   console.log(`Backtested ${out.patchCount} pending patches`)
   console.log(`Backtest:    ${out.backtestPath}`)

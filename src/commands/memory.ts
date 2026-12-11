@@ -10,18 +10,26 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { activeAdoptions, appendAdoptionEvent, type AdoptionRecord } from '../evolution/adoption.ts'
+import { activeAdoptions, appendAdoptionEvent, readAdoptionEvents, type AdoptionRecord } from '../evolution/adoption.ts'
 import { listStuckCompactions } from '../evolution/compact.ts'
 import { findLifecycleCandidates, type LifecycleCandidate } from '../evolution/lifecycle.ts'
+import { INVARIANT_GUARDRAILS_TOKEN_BUDGET } from '../evolution/probe-l0.ts'
 import { computeRecurrenceReport } from '../evolution/report.ts'
-import { appendReviewLog } from '../evolution/review-log.ts'
+import { appendReviewLog, readReviewLog } from '../evolution/review-log.ts'
 import { readSessionSummaries } from '../evolution/session-ledger.ts'
 import { resolveProjectKey } from '../loader/project-key.ts'
 import { commitRsiChange, getDefaultRsiDir, withRsiLock } from '../loader/rsi-repo.ts'
 import { resolveAgentWorkingDirectory } from '../loader/session-scope.ts'
+import { readGuardHits } from '../loader/shadow-guard.ts'
 import type { PendingPatchRecord } from '../types.ts'
 import { countExpiredPendingPatches, expireOldPendingPatches, listPendingPatches } from './approve.ts'
-import type { RememberCommandInvocation, RememberCommandResult } from './remember.ts'
+import {
+  estimateMarkdownTokens,
+  PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET,
+  USER_PREFERENCES_TOKEN_BUDGET,
+  type RememberCommandInvocation,
+  type RememberCommandResult,
+} from './remember.ts'
 
 export interface MemoryCommandOptions {
   rsiDir?: string
@@ -291,6 +299,125 @@ export async function handleForgetCommand(ctx: any, invocation: RememberCommandI
   })
 }
 
+function readPluginVersion(): string {
+  try {
+    const pkgPath = new URL('../../package.json', import.meta.url)
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown }
+    return typeof parsed.version === 'string' ? parsed.version : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+function countBulletsAndTokens(file: string): { bullets: number; tokens: number } {
+  if (!fs.existsSync(file)) return { bullets: 0, tokens: 0 }
+  const text = fs.readFileSync(file, 'utf8')
+  const bullets = text.split(/\r?\n/).filter(l => l.trim().startsWith('- ')).length
+  return { bullets, tokens: estimateMarkdownTokens(text) }
+}
+
+/**
+ * Build a redacted, shareable Markdown diagnostic report for troubleshooting and cross-environment feedback.
+ * Contains only aggregate counts, health status, and anonymized project stats — never raw paths or memory text.
+ */
+export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): string {
+  const version = readPluginVersion()
+  const userStats = countBulletsAndTokens(path.join(rsiDir, 'user', 'preferences.md'))
+  const invStats = countBulletsAndTokens(path.join(rsiDir, 'invariant', 'guardrails.md'))
+
+  const projectsDir = path.join(rsiDir, 'projects')
+  const projectRows: Array<{ label: string; bullets: number; tokens: number }> = []
+  if (fs.existsSync(projectsDir)) {
+    const dirs = fs
+      .readdirSync(projectsDir, { withFileTypes: true })
+      .filter(d => d.isDirectory())
+      .map(d => d.name)
+      .sort()
+    for (let i = 0; i < dirs.length; i++) {
+      const memFile = path.join(projectsDir, dirs[i]!, '1_declarative_memory.md')
+      const stats = countBulletsAndTokens(memFile)
+      if (stats.bullets > 0 || stats.tokens > 0) {
+        projectRows.push({ label: `project-${i + 1}`, bullets: stats.bullets, tokens: stats.tokens })
+      }
+    }
+  }
+
+  const adoptions = activeAdoptions(rsiDir)
+  const events = readAdoptionEvents(rsiDir)
+  const settledIds = new Set(events.map(e => e.patchId))
+  const inTrial = adoptions.filter(a => a.trial && !settledIds.has(a.patchId)).length
+  const rolledBack = events.filter(e => e.event === 'rolled_back').length
+  const forgotten = events.filter(e => e.event === 'forgotten').length
+  const kept = events.filter(e => e.event === 'kept').length
+
+  const reviews = readReviewLog(rsiDir)
+  const reviewCounts = { approve: 0, edit: 0, reject: 0, unsure: 0 }
+  for (const r of reviews) {
+    if (r.decision in reviewCounts) reviewCounts[r.decision as keyof typeof reviewCounts]++
+  }
+
+  const pending = listPendingPatches(rsiDir).length
+  const expired = countExpiredPendingPatches(rsiDir)
+  const stuck = listStuckCompactions(rsiDir)
+  const summaries = readSessionSummaries(rsiDir)
+  const report = adoptions.length > 0 && summaries.length > 0 ? computeRecurrenceReport(adoptions, summaries, now) : null
+  const verdictCounts = { 有效: 0, 暂无差异: 0, 变差: 0, 数据不足: 0 }
+  if (report) {
+    for (const e of report.entries) {
+      if (e.verdict in verdictCounts) verdictCounts[e.verdict as keyof typeof verdictCounts]++
+    }
+  }
+
+  const guardHits = readGuardHits(rsiDir)
+  const hitsByRule = new Map<string, number>()
+  for (const h of guardHits) hitsByRule.set(h.ruleId, (hitsByRule.get(h.ruleId) ?? 0) + 1)
+
+  const lines: string[] = [
+    `## RSI 插件诊断摘要（已脱敏，${now.toISOString().slice(0, 10)}）`,
+    '',
+    `- 环境：\`dsh-rsi-memory@${version}\` · Node \`${process.version}\` · \`${process.platform}/${process.arch}\``,
+    `- 会话台账：${summaries.length} 个已索引会话`,
+    '',
+    '### 记忆容量',
+    `- user/preferences.md：${userStats.bullets} 条，~${userStats.tokens}/${USER_PREFERENCES_TOKEN_BUDGET} tokens`,
+    `- invariant/guardrails.md：${invStats.bullets} 条，~${invStats.tokens}/${INVARIANT_GUARDRAILS_TOKEN_BUDGET} tokens`,
+    `- 项目记忆：${projectRows.length} 个活跃项目` +
+      (projectRows.length > 0
+        ? `（${projectRows.map(r => `${r.label}: ${r.bullets}条/~${r.tokens}t`).join('；')}，单项目上限 ${PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET}t）`
+        : ''),
+    '',
+    '### 演进与审核健康度',
+    `- 生效记忆：${adoptions.length} 条（试用中 ${inTrial} · 已保留 ${kept} · 自动回滚 ${rolledBack} · 人工遗忘 ${forgotten}）`,
+    `- 审核记录：共 ${reviews.length} 次（approve ${reviewCounts.approve} / edit ${reviewCounts.edit} / reject ${reviewCounts.reject} / unsure ${reviewCounts.unsure}）`,
+    `- 待审队列：pending ${pending} 条，expired ${expired} 条`,
+    `- 压缩状态：${stuck.length === 0 ? '正常' : `异常（${stuck.length} 个文件连续失败）`}`,
+  ]
+  if (report) {
+    lines.push(
+      `- 复发率统计：有效 ${verdictCounts['有效']} / 暂无差异 ${verdictCounts['暂无差异']} / 变差 ${verdictCounts['变差']} / 数据不足 ${verdictCounts['数据不足']}`,
+    )
+  }
+  if (guardHits.length > 0) {
+    const summary = [...hitsByRule.entries()].map(([id, n]) => `${id}=${n}`).join(', ')
+    lines.push(`- 只记录守卫命中：共 ${guardHits.length} 次（${summary}）`)
+  } else {
+    lines.push('- 只记录守卫命中：0 次')
+  }
+  lines.push('', '> 本摘要不含项目路径、会话原文或记忆正文，可直接用于跨环境对比或提交 Issue。')
+  return lines.join('\n')
+}
+
+export async function handleDiagCommand(
+  _ctx: any,
+  _invocation: RememberCommandInvocation,
+  options: MemoryCommandOptions = {},
+): Promise<RememberCommandResult> {
+  const homeDir = options.homeDir ?? os.homedir()
+  const rsiDir = options.rsiDir ?? getDefaultRsiDir(homeDir)
+  const now = (options.now ?? (() => new Date()))()
+  return { kind: 'success', text: buildDiagnosticReport(rsiDir, now) }
+}
+
 export function mountMemoryCommands(ctx: any, options: MemoryCommandOptions = {}): () => void {
   const commands = ctx.commands
   if (!commands || typeof commands.register !== 'function') return () => {}
@@ -305,8 +432,14 @@ export function mountMemoryCommands(ctx: any, options: MemoryCommandOptions = {}
     input: { hint: '<编号 | 关键词>' },
     handler: (invocation: RememberCommandInvocation) => handleForgetCommand(ctx, invocation, options),
   })
+  const offDiag = commands.register({
+    name: 'rsi-diag',
+    description: '生成脱敏诊断摘要（版本、容量、审核与压缩健康度）',
+    handler: (invocation: RememberCommandInvocation) => handleDiagCommand(ctx, invocation, options),
+  })
   return () => {
     offList?.()
     offForget?.()
+    offDiag?.()
   }
 }

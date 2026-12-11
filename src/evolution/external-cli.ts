@@ -12,7 +12,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from '../loader/services.ts'
 import { clauseSimilarity, REPEAT_SIMILARITY } from '../extractor/statements.ts'
 import { readExternalMemory } from './external-memory.ts'
 import { listMemoryEntries } from './lifecycle.ts'
@@ -123,8 +123,7 @@ export function printExternalReport(report: ExternalReport): void {
   }
 }
 
-const invokedPath = process.argv[1]
-if (invokedPath && import.meta.url === pathToFileURL(path.resolve(invokedPath)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const argv = process.argv.slice(2)
   const arg = (n: string): string | undefined => {
     const i = argv.indexOf(n)

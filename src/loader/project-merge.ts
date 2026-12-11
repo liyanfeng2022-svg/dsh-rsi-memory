@@ -10,7 +10,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { pathToFileURL } from 'node:url'
+import { isDirectCliExecution } from './services.ts'
 import { commitRsiChange, getDefaultRsiDir, withRsiLock } from './rsi-repo.ts'
 
 export interface ProjectMergeResult {
@@ -112,8 +112,7 @@ export async function mergeProjectMemoryDirs(
   }
 }
 
-const invoked = process.argv[1]
-if (invoked && import.meta.url === pathToFileURL(path.resolve(invoked)).href) {
+if (isDirectCliExecution(import.meta.url)) {
   const argv = process.argv.slice(2)
   const arg = (name: string) => {
     const i = argv.indexOf(name)

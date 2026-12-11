@@ -40,6 +40,7 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
    - \`target: "4_reflex_guards.json"\` — JSON object for project-specific \`ReflexGuardRule\`.
 3. \`scope: "user"\` (Cross-project personal communication & workflow preferences of the user):
    - \`target: "preferences.md"\` — Concise markdown bullet (e.g., "- 改动较大或涉及多文件前先给出方案，待用户确认后再执行").
+   - ONLY store truly universal personal preferences (language, plan-before-edit, communication style). NEVER put project-specific skill names, domain-specific SOP templates, or single-business workflows into \`user/preferences.md\` — those belong in \`scope: "domain"\`.
    - In \`rationale\`, you MUST explicitly explain why this preference applies across all projects rather than a single project.
    - If the new preference conflicts with an existing bullet in \`preferences.md\`, set \`op: "replace_entry"\` and set \`replacesEntry\` to the exact existing line being replaced.
 
@@ -53,8 +54,10 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
 - For \`skills/rsi-<name>/SKILL.md\`, \`content\` MUST start with valid YAML frontmatter (\`---\\nname: rsi-<name>\\ndescription: ...\\n---\\n...\`). The \`description\` must specify the exact trigger scenario (never vague).
 - \`rationale\` MUST be written in Simplified Chinese, because the human reviewer reads Chinese. Keep episode IDs, file paths, commands, tool names, and quoted user words verbatim.
 
-## NO DUPLICATES & ENTRY LENGTH CAP
-- Read "Current Memory Files" and "Already Pending Patches" first. If an existing entry or a pending patch already says the same thing (even in other words or another language), propose NO patch.
+## NO DUPLICATES, SINGLE TOPIC & ENTRY LENGTH CAP
+- Read "Current Memory Files" (including any \`global read-only\` user/invariant files) and "Already Pending Patches" first. If an existing entry or a pending patch already says the same thing (even in other words or another language), propose NO patch. If a domain rule only overrides a parameter from \`user/preferences.md\`, state only the project-specific delta instead of repeating the whole global rule.
+- **One bullet, one topic, one line**: for \`1_declarative_memory.md\`, \`preferences.md\`, and \`guardrails.md\`, \`content\` MUST be a single-line markdown bullet (\`- ...\`) covering ONE cohesive topic. NEVER bundle two unrelated topics into one bullet with semicolons, and NEVER output multiple bullet lines in one patch.
+- **No redundant verbatim quotes in memory body**: do NOT append \`（用户原话「...」）\` or verbatim quote parentheses to the memory entry itself — keep quotes in \`rationale\` and keep the memory entry crisp and actionable.
 - Keep every single memory entry concise: **at most ~150 tokens**. If adding new information would make an existing entry exceed ~150 tokens, rewrite the whole entry via \`op: "replace_entry"\` to tighten wording and drop filler/examples instead of appending more text to the end.
 - If your rule refines an existing memory entry, use \`op: "replace_entry"\` with \`replacesEntry\` set to that exact existing line, instead of appending a near-copy.
 
