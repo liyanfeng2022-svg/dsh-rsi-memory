@@ -5,8 +5,11 @@
  * `~/.dsh/rsi`. Only the lease holder runs scans, proposals, gating and trials, so work and
  * budget are not spent twice. The lease (`<rsiDir>/state/leader.json`) is keyed by host and
  * process id, so a hot reload in the same process keeps it; it is renewed on every cycle and
- * expires if its process stops, after which any other process takes over. Sessions run in other
- * processes are still learned from: the leader's incremental scan picks up their logs.
+ * expires if its process stops, after which any other process takes over. A process stopped
+ * without disposing the plugin (Ctrl+C, a crash) leaves its lease behind; when that owner is on
+ * this host and its process no longer exists, the lease is taken over at once instead of after
+ * it expires. Sessions run in other processes are still learned from: the leader's incremental
+ * scan picks up their logs.
  */
 
 import * as fs from 'node:fs'
@@ -37,6 +40,24 @@ function readLease(rsiDir: string): Lease | null {
   }
 }
 
+/**
+ * Whether a lease owner is a process on this host that no longer exists. Owners on other hosts,
+ * or not in `host:pid` form, are never judged dead here; their lease runs until it expires.
+ */
+export function isDeadLocalOwner(owner: string): boolean {
+  const m = /^(.+):(\d+)$/.exec(owner)
+  if (!m || m[1] !== os.hostname()) return false
+  const pid = Number(m[2])
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) return false
+  try {
+    process.kill(pid, 0)
+    return false
+  } catch (err) {
+    // EPERM: the process exists but belongs to another user.
+    return (err as NodeJS.ErrnoException).code === 'ESRCH'
+  }
+}
+
 /** Take or renew the lease; false while another live process holds it. */
 export async function tryAcquireLeadership(
   rsiDir: string,
@@ -46,7 +67,9 @@ export async function tryAcquireLeadership(
 ): Promise<boolean> {
   return await withRsiLock(rsiDir, () => {
     const lease = readLease(rsiDir)
-    if (lease && lease.owner !== owner && Date.parse(lease.expiresAt) > now.getTime()) return false
+    if (lease && lease.owner !== owner && Date.parse(lease.expiresAt) > now.getTime() && !isDeadLocalOwner(lease.owner)) {
+      return false
+    }
     const file = leasePath(rsiDir)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, JSON.stringify({ owner, expiresAt: new Date(now.getTime() + ttlMs).toISOString() }), 'utf8')

@@ -256,6 +256,30 @@ describe('cross-process leadership', () => {
     }
   })
 
+  it('takes over at once from a process on this host that exited without releasing its lease', async () => {
+    const { spawnSync } = await import('node:child_process')
+    const { tryAcquireLeadership, isDeadLocalOwner } = await import('../src/evolution/leader.ts')
+    const exited = spawnSync(process.execPath, ['-e', '']).pid
+    const host = os.hostname()
+    assert.equal(isDeadLocalOwner(`${host}:${exited}`), true)
+    assert.equal(isDeadLocalOwner(`${host}:${process.ppid}`), false) // alive
+    assert.equal(isDeadLocalOwner(`another-host:${exited}`), false) // cannot check other hosts
+    assert.equal(isDeadLocalOwner('web'), false) // not host:pid
+
+    const dir = tmpRsi()
+    try {
+      const t = new Date('2026-10-27T10:00:00Z')
+      assert.equal(await tryAcquireLeadership(dir, `${host}:${process.ppid}`, t, 60_000), true)
+      assert.equal(await tryAcquireLeadership(dir, 'me', t, 60_000), false) // live holder keeps it
+      assert.equal(await tryAcquireLeadership(dir, `${host}:${exited}`, new Date(t.getTime() + 120_000), 60_000), true)
+      assert.equal(await tryAcquireLeadership(dir, 'me', new Date(t.getTime() + 130_000), 60_000), true) // dead holder, lease unexpired
+      assert.equal(await tryAcquireLeadership(dir, `another-host:${exited}`, new Date(t.getTime() + 200_000), 60_000), true)
+      assert.equal(await tryAcquireLeadership(dir, 'me', new Date(t.getTime() + 210_000), 60_000), false) // remote holder waits for expiry
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it('does no automatic work while another process leads', async () => {
     const { mountAutoEvolution } = await import('../src/evolution/auto.ts')
     const { tryAcquireLeadership } = await import('../src/evolution/leader.ts')
