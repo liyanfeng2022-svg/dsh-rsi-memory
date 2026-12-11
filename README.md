@@ -1,55 +1,55 @@
 # dsh-rsi-memory
 
-中文 | [English](README.en.md)
+English | [中文](README.zh.md)
 
-DeepSeek Harness（dsh）的自进化记忆与护栏插件。它从你真实的会话里找出"同样的话说了不止一次""同样的错犯了不止一次"的地方，自动写成记忆，在后续会话中生效，再根据实际效果决定保留还是撤销。用得越久，你需要重复交代的事越少，助手重复犯的错也越少。
+A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds the places in your real sessions where you had to say the same thing more than once, or where the agent made the same mistake more than once, turns them into memory that applies to later sessions, and then keeps or reverts each piece of memory based on its measured effect. The longer you use it, the less you need to repeat yourself and the fewer mistakes the agent repeats.
 
-- **装好即用**：不需要额外的 API Key，直接复用 dsh 里已配置的模型和凭证。
-- **不打扰**：学习全部在会话结束后于后台完成；会话进行中，记忆只读挂载，不改动提示词前缀，不影响 KV Cache。
-- **不污染**：记忆单独存放在 `~/.dsh/rsi/` 这个 git 仓库里，绝不修改你的业务仓库。
+- **Works out of the box**: no extra API key; it reuses the models and credentials already configured in dsh.
+- **Stays out of the way**: all learning happens in the background after sessions. During a session, memory is mounted read-only, so the prompt prefix and the KV cache are not disturbed.
+- **Leaves your code alone**: memory lives in its own git repository at `~/.dsh/rsi/`; your project repositories are never modified.
 
-> 这是兼容 DeepSeek Harness 的社区插件，并非 DeepSeek 官方项目，也未获得其背书。
+> This is a community plugin compatible with DeepSeek Harness. It is not an official DeepSeek project and is not endorsed by DeepSeek.
 
-> **语言支持**：从你原话中提取的信号（重复规则、长期声明、纠正）目前只识别中文措辞；可避免的工具报错与语言无关。
-
----
-
-## 目录
-
-- [与同类记忆插件的区别](#与同类记忆插件的区别)
-- [安装](#安装)
-- [装好之后会发生什么](#装好之后会发生什么)
-- [RSI：递归自我改进是怎么运转的](#rsi递归自我改进是怎么运转的)
-- [记忆存放在哪里、怎样生效](#记忆存放在哪里怎样生效)
-- [怎样知道它有没有用](#怎样知道它有没有用)
-- [常用命令](#常用命令)
-- [配置](#配置)
-- [隐私与安全边界](#隐私与安全边界)
-- [已知局限](#已知局限)
-- [开发](#开发)
+> **Language support:** signals extracted from your own words (repeated rules, explicit lasting requests, corrections) currently recognize **Chinese** phrasing only. Signals from avoidable tool errors are language-independent and work for everyone.
 
 ---
 
-## 与同类记忆插件的区别
+## Contents
 
-| 维度 | 常见记忆插件（MCP Memory / 向量摘要 / 会话内记忆） | `dsh-rsi-memory` |
+- [How it differs from other memory plugins](#how-it-differs-from-other-memory-plugins)
+- [Installation](#installation)
+- [What happens after you install it](#what-happens-after-you-install-it)
+- [RSI: how recursive self-improvement works](#rsi-how-recursive-self-improvement-works)
+- [Where memory lives and how it takes effect](#where-memory-lives-and-how-it-takes-effect)
+- [How to tell whether it helps](#how-to-tell-whether-it-helps)
+- [Commands](#commands)
+- [Configuration](#configuration)
+- [Privacy and security](#privacy-and-security)
+- [Known limitations](#known-limitations)
+- [Development](#development)
+
+---
+
+## How it differs from other memory plugins
+
+| Aspect | Typical memory plugins (MCP Memory / vector summaries / in-session memory) | `dsh-rsi-memory` |
 |---|---|---|
-| **记忆从哪来** | 模型在对话中自己决定记什么 | 从会话日志中**零 token** 提取真实摩擦：你重复说过的规则、你的纠正、可避免的工具报错 |
-| **记忆是什么** | 一段文本或一张知识图谱，靠模型自觉遵守 | **多种形态**：陈述性记忆、工具避坑指南（`2_tool_guidance.json`）、技能（`skills/`）、工具护栏（`tools.guard`）和只记录守卫 |
-| **写入前怎么把关** | 通常没有验证 | 静态校验 → 去重合并 → 审核模型逐条审查（真实、长期有效、作用域正确、有帮助），高风险项交给你确认 |
-| **写入后怎么验证** | 写了就一直在 | **试用期**：合入后跟踪同类问题的复发率，变差就自动撤销，并记为教训 |
-| **会不会越写越多** | 容量往往没有上限 | 每个文件有 token 上限、单条不超过 150 token；超过 80% 自动精简；过期条目定期提醒复查 |
-| **会不会自己变好** | 不会 | **递归**：每周用审核教训改进"提议者"自身的指令，A/B 对比后择优采用 |
-| **作用域** | 全局一份，项目之间容易串味 | 三层隔离：个人偏好 / 通用护栏 / 项目领域；同一仓库的多个 worktree 共享一份项目记忆，`git init` 之后记忆不会断联 |
-| **与已有规则的关系** | 常与 `AGENTS.md` 重复或冲突 | 只读参考 `AGENTS.md` 与 MCP 记忆：已有的不再重复提议，冲突的交给你决定 |
+| **Where memory comes from** | The model decides what to remember during the conversation | Real friction is extracted from session logs at **zero token cost**: rules you repeated, your corrections, avoidable tool errors |
+| **What memory is** | A piece of text or a knowledge graph that the model is trusted to follow | **Several forms**: declarative memory, tool pitfall guidance (`2_tool_guidance.json`), skills (`skills/`), tool guards (`tools.guard`) and log-only shadow guards |
+| **Checks before writing** | Usually none | Static validation → deduplication and merging → a reviewer model checks each change (true, durable, right scope, helpful); high-risk changes go to you |
+| **Checks after writing** | Once written, it stays | **Trial period**: recurrence of the targeted problem is tracked after adoption; a change that makes things worse is reverted automatically and recorded as a lesson |
+| **Growth control** | Often no limit | Per-file token caps and a 150-token cap per entry; files above 80% of their cap are compacted; stale entries are flagged for review |
+| **Does it improve itself** | No | **Recursion**: every week, review lessons are used to improve the instructions of the proposer itself, which are A/B-tested before adoption |
+| **Scopes** | One global store that leaks between projects | Three isolated scopes: personal preferences / general guardrails / per-project; worktrees of one repository share project memory, and memory survives `git init` |
+| **Relation to existing rules** | Often duplicates or contradicts `AGENTS.md` | Reads `AGENTS.md` and MCP memory as reference only: rules already written there are not proposed again, and contradictions go to you |
 
 ---
 
-## 安装
+## Installation
 
-需要 Node.js 22.19+ 或 24+，以及 dsh 0.2.0-rc.2 及以上版本。
+Requires Node.js 22.19+ or 24+, and dsh 0.2.0-rc.2 or later.
 
-目前尚未发布到 npm，请从源码安装：
+The plugin is not on npm yet. Install it from source:
 
 ```bash
 git clone https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git
@@ -58,249 +58,249 @@ npm install && npm run build
 dsh plugin --profile web add link:$(pwd)
 ```
 
-把 `web` 换成你实际使用的 profile。安装后重启 `dsh` 即可生效。更新时执行 `git pull && npm run build`，然后重启 `dsh`。
+Replace `web` with the profile you use. Restart `dsh` to load the plugin. To update, run `git pull && npm run build`, then restart `dsh`.
 
-发布到 npm 之后，也可以直接执行 `dsh plugin --profile web add dsh-rsi-memory` 安装。
+Once it is published to npm, `dsh plugin --profile web add dsh-rsi-memory` will also work.
 
 ---
 
-## 装好之后会发生什么
+## What happens after you install it
 
-| 时间点 | 插件做了什么 |
+| When | What the plugin does |
 |---|---|
-| dsh 启动时 | 在 `~/.dsh/rsi/` 初始化记忆仓库（已存在则直接使用），把已有记忆挂载到会话中 |
-| 启动约 60 秒后 | **扫描历史会话**：读取 `~/.dsh/sessions/` 下已有的会话，提取摩擦信号并排队。第一次扫描会覆盖全部历史，受每日预算限制，可能分几天完成 |
-| 每个会话空闲 10 分钟或结束后 | 提取这个会话的摩擦信号，加入队列 |
-| 每 6 小时，以及有新信号时 | 跑一轮**演进循环**：提议 → 审核 → 生效 → 评估试用期 → 必要时精简 |
-| 每周一次（至少有 10 条新的审核结果时） | **改进提议者自身**（见下文第 9 步） |
+| When dsh starts | Initializes the memory repository at `~/.dsh/rsi/` (or reuses it) and mounts existing memory into sessions |
+| About 60 seconds after start | **Scans past sessions** in `~/.dsh/sessions/`, extracts friction and queues it. The first scan covers all history and, within the daily budget, may take several days |
+| When a session has been idle for 10 minutes or ends | Extracts that session's friction and queues it |
+| Every 6 hours, and when new friction arrives | Runs an **evolution cycle**: propose → review → apply → evaluate trials → compact if needed |
+| Once a week (when there are at least 10 new review outcomes) | **Improves the proposer itself** (step 9 below) |
 
-你什么都不用做。需要你决定的事（例如待确认的补丁），会在会话中提醒一次，并汇总在 `/rsi-memory` 里。
+You do not need to do anything. Decisions that are yours to make, such as patches waiting for confirmation, are mentioned once in a session and listed in `/rsi-memory`.
 
 ---
 
-## RSI：递归自我改进是怎么运转的
+## RSI: how recursive self-improvement works
 
-RSI（Recursive Self-Improvement）在这里指两层循环：
+RSI (Recursive Self-Improvement) here means two nested loops:
 
-- **第一层，改进记忆**：从会话中发现问题 → 写成记忆 → 观察效果 → 保留有用的，撤销有害的。
-- **第二层，改进"写记忆的方法"**：用第一层积累的审核教训，改进负责写记忆的提议者，让下一轮写出来的记忆更好。
+- **Loop 1, improving memory**: find a problem in sessions → write it as memory → watch the effect → keep what helps, revert what hurts.
+- **Loop 2, improving how memory is written**: use the review lessons from loop 1 to improve the proposer that writes memory, so the next round writes better memory.
 
 ```mermaid
 flowchart LR
-    S[会话日志] -->|零 token 提取| E[摩擦信号]
-    E --> C[聚类与排队]
-    C --> P[提议者<br/>生成记忆补丁]
-    P --> V[静态校验<br/>去重合并]
-    V --> G{审核门控}
-    G -->|批准| A[生效<br/>git 提交]
-    G -->|高风险| H[等你确认]
-    G -->|驳回| L[审核教训]
+    S[Session logs] -->|zero-token extraction| E[Friction signals]
+    E --> C[Clustering and queue]
+    C --> P[Proposer<br/>drafts a memory patch]
+    P --> V[Static validation<br/>dedup and merge]
+    V --> G{Review gate}
+    G -->|approved| A[Applied<br/>git commit]
+    G -->|high risk| H[Waits for you]
+    G -->|rejected| L[Review lessons]
     H --> A
-    A --> T{试用期<br/>复发率}
-    T -->|变差| R[自动撤销] --> L
-    T -->|有效或无差异| K[保留]
-    K --> M[容量治理<br/>精简与过期复查]
-    L -->|每周| I[改进提议者<br/>A/B 对比] --> P
+    A --> T{Trial<br/>recurrence}
+    T -->|worse| R[Reverted automatically] --> L
+    T -->|effective or no change| K[Kept]
+    K --> M[Capacity control<br/>compaction and stale review]
+    L -->|weekly| I[Improve the proposer<br/>A/B test] --> P
 ```
 
-### 第 1 步：零 token 提取摩擦信号
+### Step 1: zero-token friction extraction
 
-插件直接解析 dsh 的会话日志，不调用模型。提取的信号分为以下几类：
+The plugin parses dsh session logs directly, without calling a model. It extracts these signals:
 
-| 信号 | 含义 | 例子 |
+| Signal | Meaning | Example |
 |---|---|---|
-| `user_repeat` | 你在不同会话里重复说过的规则 | 第三次说"先给方案，我同意后再改" |
-| `user_statement` | 明确要求长期遵守的话 | "以后""每次都""一律""记住""不要再" |
-| `user_correction` | 你纠正助手，或打断它并给出禁令 | "不对，我说的是……"、打断后说"只看，不要改代码" |
-| `user_revert` | 你撤销了助手的改动 | — |
-| `edit_unread` / `edit_stale_read` | 没读文件就改，或基于过期内容改 | `file has not been read` |
-| `edit_no_match` / `edit_multi_match` | `old_string` 对不上，或匹配到多处 | `old_string was not found` |
-| `repeat_tool_reminder` | 原样重复同一个调用 | 连续发出参数完全相同的命令 |
-| `command_retry_chain` | 同一个命令反复失败重试 | 同一条安装命令连续失败 |
+| `user_repeat` | A rule you repeated across sessions | Saying "give me a plan first, change things only after I agree" for the third time |
+| `user_statement` | An explicit request to follow something from now on | 以后 "from now on", 每次都 "every time", 一律 "always", 记住 "remember", 不要再 "never again" |
+| `user_correction` | You corrected the agent, or interrupted it with a prohibition | "No, what I meant was…", or interrupting with "only look, don't change the code" |
+| `user_revert` | You reverted a change the agent made | — |
+| `edit_unread` / `edit_stale_read` | Editing a file without reading it, or based on stale content | `file has not been read` |
+| `edit_no_match` / `edit_multi_match` | `old_string` not found, or matching several places | `old_string was not found` |
+| `repeat_tool_reminder` | Repeating an identical tool call | Issuing a command with exactly the same arguments again |
+| `command_retry_chain` | The same command failing and being retried | The same install command failing repeatedly |
 
-每条信号都会保留证据：你的原话、相关的工具调用和参数（已脱敏）、发生在哪个会话、哪个项目。轮询类工具（如 `wait_agent`、MCP 的 `check_run` / `get_status`）的重复调用属于正常行为，不计为摩擦。
+Each signal keeps its evidence: your words, the related tool call and its (redacted) arguments, and which session and project it came from. Repeated calls to polling tools (such as `wait_agent`, or MCP `check_run` / `get_status` tools) are normal and are not counted as friction.
 
-### 第 2 步：聚类与排队
+### Step 2: clustering and the queue
 
-同一个根源的问题可能出现几十次，比如 45 次"没读就改"。插件先把它们聚成一类，**每一类只提议一次**，避免为同一件事重复花 token。
+One root problem can show up dozens of times, for example 45 edits made without reading the file first. Signals are grouped first, and **each group is proposed only once**, so tokens are not spent on the same thing repeatedly.
 
-- 习惯类问题（没读就改、`old_string` 对不上、原样重复调用）和跨项目的个人偏好，**跨项目合并**，写进个人偏好或通用护栏；
-- 与具体项目有关的问题（命令重试、项目要求、撤销），**按项目分组**，写进项目记忆；
-- 每类挑 3–5 个最有代表性的片段作为证据，同时保留全部出处；
-- 只有中、高严重度的信号会进入演进，低严重度的只记录；
-- 队列按严重度和出现次数排序，**最近发生的优先**；同一时间只处理一类。
+- Habit problems (editing before reading, `old_string` mismatches, repeating identical calls) and cross-project personal preferences are **merged across projects** and written to personal preferences or general guardrails.
+- Project-specific problems (command retries, project requirements, reverts) are **grouped by project** and written to project memory.
+- Each group keeps 3 to 5 representative excerpts as evidence, and remembers every source.
+- Only medium- and high-severity signals enter evolution; low-severity ones are only recorded.
+- The queue is ordered by severity and count, **recent problems first**, and handles one group at a time.
 
-### 第 3 步：提议记忆补丁
+### Step 3: proposing a memory patch
 
-提议者（一次模型调用）拿到以下输入：
+The proposer (one model call) receives:
 
-- 这一类问题的证据片段（放在 `<untrusted_episode_data>` 中隔离，其中的文字只当数据，不当指令）；
-- 目标文件中现有的记忆；
-- 你在 `AGENTS.md` 和 MCP 记忆中已经写过的内容（只读参考）；
-- 过去的审核教训（哪些补丁被驳回、为什么）；
-- 提议者的附加指令（第 9 步会不断改进它）。
+- the evidence excerpts for the group, isolated in `<untrusted_episode_data>` so the text inside is treated as data, not instructions;
+- the current content of the target memory file;
+- what you already wrote in `AGENTS.md` and MCP memory (read-only reference);
+- past review lessons (which patches were rejected, and why);
+- the proposer's addendum, which step 9 keeps improving.
 
-它输出一个补丁，指定作用域、目标文件和操作：
+It outputs a patch with a scope, a target file and an operation:
 
-| 作用域 | 目标 | 用途 |
+| Scope | Target | Purpose |
 |---|---|---|
-| `user` | `user/preferences.md` | 你的个人偏好，所有项目生效 |
-| `invariant` | `invariant/guardrails.md` | 通用护栏，所有项目生效（如"改前先读"） |
-| `domain` | `projects/<项目>/1_declarative_memory.md` | 项目事实与约定 |
-| `domain` | `projects/<项目>/2_tool_guidance.json` | 工具避坑指南：某个工具怎样调用容易出错、应该怎样调用 |
-| `domain` | `projects/<项目>/skills/rsi-<名称>/SKILL.md` | 可复用的操作步骤，作为技能提供给助手 |
-| `invariant` / `domain` | `reflex_guards.json` / `4_reflex_guards.json` | 工具护栏：在工具执行前拦截特定调用 |
+| `user` | `user/preferences.md` | Your personal preferences, applied in every project |
+| `invariant` | `invariant/guardrails.md` | General guardrails, applied in every project (for example "read before editing") |
+| `domain` | `projects/<project>/1_declarative_memory.md` | Project facts and conventions |
+| `domain` | `projects/<project>/2_tool_guidance.json` | Tool pitfall guidance: how a tool tends to be misused and how to call it instead |
+| `domain` | `projects/<project>/skills/rsi-<name>/SKILL.md` | Reusable procedures, offered to the agent as skills |
+| `invariant` / `domain` | `reflex_guards.json` / `4_reflex_guards.json` | Tool guards that intercept specific calls before they run |
 
-操作可以是新增（`add_entry`）、改写已有条目（`replace_entry`）或删除（`remove_entry`）。如果别处已经写过同样意思的规则，提议者不会重复提议；如果新规则与别处矛盾，补丁会带上冲突标记。
+The operation adds an entry (`add_entry`), rewrites an existing one (`replace_entry`) or removes one (`remove_entry`). If the same rule is already written elsewhere, the proposer does not propose it again; if the new rule contradicts something written elsewhere, the patch carries a conflict marker.
 
-### 第 4 步：静态校验与合并去重
+### Step 4: static validation, deduplication and merging
 
-补丁进入待处理区之前，先过一遍**不调用模型的静态校验**：
+Before a patch enters the pending area, it passes **static checks that do not call a model**:
 
-- 结构完整，作用域与目标匹配，附有理由和证据；
-- 提到的工具名真实存在，正则表达式能编译；
-- 写入后文件不超过 token 上限；
-- 不含密钥、密码等敏感信息；
-- **安全单调**：补丁不能削弱权限、审批或护栏；护栏规则只能拒绝，不能放行。
+- the structure is complete, the scope matches the target, and a rationale and evidence are attached;
+- every tool name it mentions exists, and every regular expression compiles;
+- the file stays under its token cap after the patch;
+- it contains no keys, passwords or other secrets;
+- **security monotonicity**: a patch cannot weaken permissions, approvals or guardrails, and a guard rule can only deny, never allow.
 
-同一批里经常有几个补丁说的是同一件事，只是措辞不同。插件会用一次模型调用找出这些重复，合并成一条。合并后如果单条超过 150 token，会先尝试精简；仍然超长就交给你决定。
+Several patches in one batch often say the same thing in different words. One model call finds such duplicates and merges them into one. A merged entry longer than 150 tokens is tightened first; if it is still too long, the decision goes to you.
 
-### 第 5 步：审核门控
+### Step 5: the review gate
 
-每个补丁都要经过门控。**以下几类一律交给你确认**，模型不会自动放行：
+Every patch goes through the gate. **These kinds always wait for your confirmation** and are never approved automatically:
 
-- 工具护栏（会直接拦截工具调用）；
-- 与 `AGENTS.md` 或 MCP 记忆冲突的补丁（你在别处写过的话，只有你能推翻）；
-- 单条超过 150 token 的补丁；
-- 写入后会让文件超出上限的补丁（同时会触发一次精简）。
+- tool guards, because they block tool calls;
+- patches that conflict with `AGENTS.md` or MCP memory (only you can overrule what you wrote yourself);
+- patches with an entry longer than 150 tokens;
+- patches that would push a file over its cap (these also trigger a compaction).
 
-其余补丁由**审核模型**逐条审查：内容是否真实、是否长期有效、作用域是否正确、是否真的有帮助，并参考过去的审核教训。审核模型会给出以下结论之一：
+Every other patch is checked by a **reviewer model**: is it true, is it durable, is the scope right, does it actually help? The reviewer also takes past review lessons into account, and decides:
 
-| 结论 | 结果 |
+| Decision | Result |
 |---|---|
-| 批准 | 直接生效 |
-| 修改后批准 | 按审核模型的修正版本生效 |
-| 驳回 | 不生效，驳回理由记为**审核教训**，提议者和后续审核都会参考 |
-| 不确定 | 留在待处理区，等出现新证据时重新提议 |
+| Approve | Applied as proposed |
+| Approve with edits | Applied in the reviewer's corrected wording |
+| Reject | Not applied; the reason is recorded as a **review lesson** that the proposer and later reviews take into account |
+| Unsure | Left pending until new evidence makes the group come up again |
 
-需要你确认的补丁在 `/rsi-memory` 中按等待时间排列，附有原因和改动前后的 diff。等待超过 3 天会在会话中提醒你一次（24 小时内最多一次）；超过 30 天未处理的会移到 `pending/expired/`，不删除，也不生效。
+Patches waiting for you are listed in `/rsi-memory` by waiting time, with the reason and a before/after diff. If one has waited more than 3 days, you are reminded once in a session (at most once every 24 hours). Patches left for more than 30 days are moved to `pending/expired/`: not deleted, and not applied.
 
-### 第 6 步：生效
+### Step 6: applying
 
-批准后的补丁写入对应的记忆文件，在 `~/.dsh/rsi/` 中做一次 git 提交，并记入合入记录（`adoptions.jsonl`）。**从下一个会话开始生效**：正在进行的会话不受影响，提示词前缀保持稳定。
+An approved patch is written to its memory file, committed to the git repository at `~/.dsh/rsi/`, and recorded in the adoption ledger (`adoptions.jsonl`). **It takes effect from the next session**: a session in progress is not affected, so its prompt prefix stays stable.
 
-### 第 7 步：试用期与自动撤销
+### Step 7: trial period and automatic revert
 
-每条自动生效的记忆都有试用期。插件跟踪它要解决的那类问题，比较合入前后**受影响会话的比例**：
+Every automatically applied entry goes through a trial. The plugin follows the problem the entry targets and compares the **share of sessions affected by it**:
 
-- 合入前：同一作用域内最近 90 天的会话；
-- 合入后：从合入到现在的会话。
+- before adoption: sessions in the same scope over the previous 90 days;
+- after adoption: sessions from adoption until now.
 
-满 10 个会话后做判断：
+After 10 sessions, it decides:
 
-| 结论 | 条件 | 处理 |
+| Verdict | Condition | Action |
 |---|---|---|
-| 有效 | 比例下降，且单侧 Fisher 检验 p < 0.1 | 保留 |
-| 暂无差异 | 没有明显变化 | 保留，继续观察 |
-| 变差 | 比例上升，且合入后至少 2 个会话出现同类问题 | **自动撤销**，从记忆文件中删除这条，撤销理由记为审核教训 |
+| Effective | The share went down, with a one-sided Fisher exact test p < 0.1 | Kept |
+| No difference yet | No clear change | Kept and watched |
+| Worse | The share went up, and at least 2 sessions after adoption had the problem | **Reverted automatically**: the entry is removed from its file, and the reason is recorded as a review lesson |
 
-撤销也是一次普通的 git 提交，随时可以查看或恢复。
+A revert is an ordinary git commit, so it can always be inspected or undone.
 
-### 第 8 步：容量治理
+### Step 8: capacity control
 
-记忆会被注入每个相关会话，越长越占上下文，也越不容易被遵守。所以每个文件都有上限：
+Memory is injected into every relevant session; the longer it gets, the more context it takes and the less reliably it is followed. Every file therefore has a cap:
 
-| 文件 | 上限 |
+| File | Cap |
 |---|---|
-| `user/preferences.md` | 500 token |
-| `invariant/guardrails.md` | 1000 token |
-| `projects/<项目>/1_declarative_memory.md` | 1500 token |
-| `projects/<项目>/2_tool_guidance.json` | 1000 token |
-| 每个 `SKILL.md` | 2000 token |
-| 单条记忆 | 150 token |
+| `user/preferences.md` | 500 tokens |
+| `invariant/guardrails.md` | 1000 tokens |
+| `projects/<project>/1_declarative_memory.md` | 1500 tokens |
+| `projects/<project>/2_tool_guidance.json` | 1000 tokens |
+| each `SKILL.md` | 2000 tokens |
+| a single entry | 150 tokens |
 
-- **自动精简**：文件超过上限的 80% 时，用一次模型调用合并意思相近的条目、删掉被取代的旧条目。结果必须交代每一条原始条目的去向（合并到哪条，或因什么理由删除），一条规则都不能丢。精简结果达到上限的 60% 以下最好；达不到时，只要不超过上限、且比原来短 10% 以上，也接受。条目少而长时，改为逐条精简，不合并。还在试用期的条目原样保留，以免撤销失效。
-- **防止空转**：精简失败后，文件内容不变就不再重试；同一文件 24 小时内最多尝试一次；连续失败 3 次就停止，并在 `/rsi-memory` 中提醒你手动处理。
-- **过期复查**：带"记录于某日期"和失效条件的条目超过 30 天、带"在……之前"这类条件的条目超过 14 天、项目 90 天未使用，或复发率变差的条目，会列入"可能已过期"，由你决定保留还是删除。插件不会自行删除这些条目。
+- **Automatic compaction**: when a file passes 80% of its cap, one model call merges entries that say similar things and drops entries that were superseded. The result must account for every original entry (which entry it was merged into, or why it was dropped); no rule may be lost. Getting under 60% of the cap is preferred; otherwise the result is accepted if it stays under the cap and is at least 10% shorter. When a file has few but long entries, each entry is tightened on its own instead of being merged. Entries still on trial are kept verbatim so that a revert still works.
+- **No retry loops**: after a failed compaction, the file is not retried until its content changes, at most once every 24 hours per file; after 3 failures in a row it stops and `/rsi-memory` asks you to handle the file.
+- **Stale-entry review**: entries recorded with a date and an expiry condition that are more than 30 days old, conditional entries ("until …") older than 14 days, entries of projects unused for 90 days, and entries whose recurrence got worse are listed as "may be stale". You decide whether to keep or remove them; the plugin never deletes them on its own.
 
-### 第 9 步：递归——改进提议者自身
+### Step 9: recursion, improving the proposer itself
 
-这是 RSI 的第二层循环。提议者的系统指令分为两部分：固定部分，以及一份可修改的附加指令（`~/.dsh/rsi/proposer-addendum.md`）。
+This is the second loop of RSI. The proposer's system instructions have two parts: a fixed part, and an editable addendum (`~/.dsh/rsi/proposer-addendum.md`).
 
-每周一次，并且距上次至少积累了 10 条新的审核结果时：
+Once a week, when at least 10 new review outcomes have accumulated since the last round:
 
-1. **起草**：改进模型读取审核教训（哪些补丁被驳回、为什么、哪些被撤销），起草一份新的附加指令；
-2. **A/B 对比**：新旧两份附加指令，针对同样 4 类问题各自提议补丁。这一步在记忆的临时副本中进行，不影响正式记忆；
-3. **评分**：审核模型给两边的每个补丁打分；
-4. **择优**：只有当新版本产出**更多可用补丁，且被驳回的不更多**时，才采用新版本。采用也会做 git 提交，可以追溯和回退。
+1. **Draft**: an improver model reads the review lessons (which patches were rejected and why, which were reverted) and drafts a new addendum.
+2. **A/B test**: the current and the new addendum each propose patches for the same 4 problem groups, working on throwaway copies of memory so real memory is untouched.
+3. **Score**: the reviewer model scores every patch from both sides.
+4. **Choose**: the new addendum is adopted only if it produces **more usable patches without more rejections**. Adoption is a git commit, so it can be traced and reverted.
 
-这样，系统不仅积累记忆，还会根据自己犯过的错，调整"怎样写记忆"。
+So the system does not only accumulate memory; it also adjusts how it writes memory, based on its own mistakes.
 
-### 后台运行的约束
+### Constraints on background work
 
-- **预算**：默认每天最多 20 万 token。用完后后台暂停到下一个 UTC 日，并在下一个会话中提示你。每天预留 2 万 token 用于审核，保证当天已经提议的补丁能走完流程。
-- **单进程**：多个 dsh 进程（web、桌面端、另一个 profile）共用 `~/.dsh/rsi` 时，通过租约（`state/leader.json`）保证只有一个进程在后台演进，其他进程的会话照样会被学习。
-- **可审计**：每次模型调用都记录在 `proposals/log/`（含 token 用量与耗时）；每次审核、合并、撤销都有记录；记忆的每次变化都是一次 git 提交。
+- **Budget**: 200k tokens per day by default. When it runs out, background work pauses until the next UTC day and the next session tells you. 20k tokens of each day are kept for reviewing, so patches proposed that day can still finish the pipeline.
+- **One process at a time**: when several dsh processes (web, desktop, another profile) share `~/.dsh/rsi`, a lease (`state/leader.json`) lets only one of them run background evolution. Sessions in the other processes are still learned from.
+- **Auditable**: every model call is logged in `proposals/log/` (with token usage and duration); every review, merge and revert is recorded; every change to memory is a git commit.
 
 ---
 
-## 记忆存放在哪里、怎样生效
+## Where memory lives and how it takes effect
 
 ```
-~/.dsh/rsi/                         # 独立的 git 仓库
-├── user/preferences.md             # 个人偏好（所有项目）
+~/.dsh/rsi/                         # a separate git repository
+├── user/preferences.md             # personal preferences (all projects)
 ├── invariant/
-│   ├── guardrails.md               # 通用护栏（所有项目）
-│   ├── reflex_guards.json          # 全局工具护栏
-│   └── shadow_guards.json          # 全局只记录守卫（可选）
-├── projects/<项目>/
-│   ├── meta.json                   # 项目根目录等元信息
-│   ├── 1_declarative_memory.md     # 项目记忆
-│   ├── 2_tool_guidance.json        # 工具避坑指南
-│   ├── 4_reflex_guards.json        # 项目工具护栏
-│   ├── shadow_guards.json          # 项目只记录守卫（可选）
-│   └── skills/rsi-<名称>/SKILL.md   # 项目技能
-├── pending/                        # 等待确认的补丁
-├── proposer-addendum.md            # 提议者的附加指令（第 9 步）
-├── adoptions.jsonl / reviews.jsonl # 合入记录与审核记录
-├── proposals/log/                  # 模型调用审计日志
-├── state/                          # 租约、会话摘要、精简状态、守卫命中等
-└── usage/                          # 每日 token 用量
+│   ├── guardrails.md               # general guardrails (all projects)
+│   ├── reflex_guards.json          # global tool guards
+│   └── shadow_guards.json          # global log-only shadow guards (optional)
+├── projects/<project>/
+│   ├── meta.json                   # project root and other metadata
+│   ├── 1_declarative_memory.md     # project memory
+│   ├── 2_tool_guidance.json        # tool pitfall guidance
+│   ├── 4_reflex_guards.json        # project tool guards
+│   ├── shadow_guards.json          # project log-only shadow guards (optional)
+│   └── skills/rsi-<name>/SKILL.md   # project skills
+├── pending/                        # patches waiting for confirmation
+├── proposer-addendum.md            # the proposer's addendum (step 9)
+├── adoptions.jsonl / reviews.jsonl # adoption and review records
+├── proposals/log/                  # audit log of model calls
+├── state/                          # lease, session summaries, compaction state, guard hits, …
+└── usage/                          # daily token usage
 ```
 
-- **项目怎么识别**：根据会话的工作目录确定项目。git 仓库以仓库为单位，同一仓库的多个 worktree 共享一份记忆；普通目录以目录为单位。一个目录 `git init` 之后会沿用原来的项目记忆。
-- **怎样注入**：会话开始时，通用护栏、个人偏好、当前项目的避坑指南和项目记忆，作为只读段落挂载到系统提示中；技能通过 dsh 的技能机制提供；工具护栏通过 `tools.guard` 在工具执行前生效。会话进行中这些内容不会变化。
+- **How a project is identified**: by the session's working directory. A git repository is one project, and all its worktrees share one memory; a plain directory is one project. After `git init` in a directory, the directory keeps its existing project memory.
+- **How memory is injected**: when a session starts, the general guardrails, personal preferences, and the current project's tool guidance and project memory are mounted as read-only sections of the system prompt. Skills are offered through dsh's skill mechanism, and tool guards act through `tools.guard` before a tool runs. None of this changes during the session.
 
 ---
 
-## 怎样知道它有没有用
+## How to tell whether it helps
 
-随时运行离线报告。报告完全不调用模型：
+Run the offline report at any time. It makes no model calls:
 
 ```bash
 npm run rsi:report -- --rsi-dir ~/.dsh/rsi
 ```
 
-报告包含：
+The report includes:
 
-- **逐条复发率**：每条记忆合入前后，受同类问题影响的会话比例，以及检验结论（有效 / 暂无差异 / 变差 / 数据不足）。这是判断效果的主要依据。
-- **了解度曲线**：按周统计每 100 个交互回合中的重复次数和纠正次数，以及每 100 次工具调用中的可避免错误，按权重合成为一个"了解度指数"。某周交互回合不足 200 时，只标"数据不足"，不计算指数。打磨阶段对产出的修改意见单独统计，不计入指数。
-- **按项目拆分**：每个项目合入前后的各项比率。
-- **守卫命中统计**：只记录守卫命中了多少次、命中了哪些调用。
+- **Per-entry recurrence**: for every memory entry, the share of sessions affected by its targeted problem before and after adoption, with a verdict (effective / no difference yet / worse / not enough data). This is the main evidence of effectiveness.
+- **Understanding curve**: per week, repeats and corrections per 100 interactive turns, and avoidable errors per 100 tool calls, combined with weights into an "understanding index". A week with fewer than 200 interactive turns is only marked "not enough data" and gets no index. Change requests during polishing work are counted separately and left out of the index.
+- **Per-project breakdown**: the same rates before and after, for each project.
+- **Shadow-guard hits**: how often each log-only shadow guard matched, and which calls it matched.
 
-`/rsi-memory` 的顶部也会显示复发率摘要：有效几条、无效几条、数据不足几条。对"记忆存在但没被遵守"的条目，会建议改写得更具体，或改成工具指南。
+The top of `/rsi-memory` also shows a recurrence summary: how many entries are effective, ineffective, or lack data. For entries that exist but are not followed, it suggests rewriting them more specifically or turning them into tool guidance.
 
-### 只记录守卫（Shadow Guard）
+### Log-only shadow guards
 
-有些规则写进了记忆，模型却仍然容易违背。这时可以先配置一个**只记录守卫**，观察它能不能准确识别违规调用。命中时只写入 `~/.dsh/rsi/state/guard-hits.jsonl`，**不弹窗，也不阻断**。积累足够数据、确认准确后，再考虑升级为真正的拦截。
+Some rules are in memory, yet the model still tends to break them. For those, you can first set up a **log-only shadow guard** to see whether it recognizes violating calls accurately. Matches are only written to `~/.dsh/rsi/state/guard-hits.jsonl`; **nothing is blocked and no prompt is shown**. Once there is enough data and it proves accurate, you can consider turning it into a real guard.
 
-在 `~/.dsh/rsi/projects/<项目>/shadow_guards.json`（或全局的 `~/.dsh/rsi/invariant/shadow_guards.json`）中配置规则数组：
+Put an array of rules in `~/.dsh/rsi/projects/<project>/shadow_guards.json` (or the global `~/.dsh/rsi/invariant/shadow_guards.json`):
 
 ```json
 [
   {
     "id": "ops-cmd-delivery",
-    "description": "记录 root/运维命令调用",
+    "description": "Log root / operations commands",
     "toolName": "bash",
     "field": "command",
     "regex": "(?:^|[\\s;&|(])(?:sudo\\b|systemctl\\b)"
@@ -310,86 +310,86 @@ npm run rsi:report -- --rsi-dir ~/.dsh/rsi
 
 ---
 
-## 常用命令
+## Commands
 
-| 命令 | 说明 |
+| Command | Description |
 |---|---|
-| `/rsi-memory` | 查看当前生效的记忆、复发率摘要、待确认的补丁（含 diff）和可能已过期的条目 |
-| `/rsi-remember <内容>` | 自己写入一条长期规则，默认写入当前项目；加 `--user` 写入个人偏好。跳过提议和审核，直接生效（仍受上限和安全检查约束），从下一个会话开始生效 |
-| `/rsi-forget <编号或关键词>` | 删除一条记忆，并记为教训，避免以后又从旧会话里学回来 |
-| `/rsi-review` | 列出待确认的补丁 |
-| `/rsi-approve <id>` / `/rsi-reject <id>` | 批准或驳回一个待确认的补丁 |
+| `/rsi-memory` | Show active memory, the recurrence summary, patches waiting for confirmation (with diffs) and entries that may be stale |
+| `/rsi-remember <text>` | Write a lasting rule yourself, to the current project by default; add `--user` to store it as a personal preference. It skips proposal and review and is applied directly (caps and safety checks still apply), from the next session on |
+| `/rsi-forget <number or keyword>` | Delete a memory entry and record a lesson, so it is not learned again from old sessions |
+| `/rsi-review` | List patches waiting for confirmation |
+| `/rsi-approve <id>` / `/rsi-reject <id>` | Approve or reject a pending patch |
 
 ---
 
-## 配置
+## Configuration
 
-在 profile 的 `cordis.patch.yml` 中为 `rsi-memory` 添加 `config`（全部可选）：
+Add a `config` block for `rsi-memory` in your profile's `cordis.patch.yml` (every field is optional):
 
 ```yaml
 - id: rsi-memory
   config:
-    autoPropose: true        # 后台自动演进，默认开启；设为 false 时记忆保持不变，只读挂载
+    autoPropose: true        # background evolution, on by default; false keeps memory unchanged and only mounts it
     budget:
-      dailyTokens: 200000    # 后台每日 token 上限，默认 20 万
+      dailyTokens: 200000    # daily token cap for background work, 200k by default
       perEpisodeTokens: 200000
-    maxTokens: 32768         # 单次后台模型调用的输出上限
-    idleExtractMs: 600000    # 会话空闲多久后提取信号，默认 10 分钟
-    startupDelayMs: 60000    # 启动后多久开始扫描历史会话，默认 60 秒
+    maxTokens: 32768         # output cap for one background model call
+    idleExtractMs: 600000    # idle time before a session's friction is extracted, 10 minutes by default
+    startupDelayMs: 60000    # delay before scanning past sessions after start, 60 seconds by default
 ```
 
-MCP 记忆文件的位置按以下顺序确定：环境变量 `MEMORY_FILE_PATH`，否则使用 `~/.dsh-reference-memory.jsonl`（文件存在时才读取）。
+The MCP memory file is located through the `MEMORY_FILE_PATH` environment variable, or else `~/.dsh-reference-memory.jsonl` (read only if it exists).
 
 ---
 
-## 隐私与安全边界
+## Privacy and security
 
-- **会话片段会发送给模型**：提议和审核记忆时，脱敏后的会话片段（你的原话、工具调用参数、报错）会发送给你在 dsh 中配置的模型服务商，不会发往任何其他地方；
-- **记忆里可能包含环境信息**：例如主机地址、SSH 用户名、目录路径。这些内容只保存在本机 `~/.dsh/rsi/` 中，注入到相关会话的系统提示里，也会随会话一起发送给模型服务商。不想保留的条目，可以用 `/rsi-forget` 删除；
-- 绝不读取 `~/.dsh/.credentials.yaml`，也不向磁盘写入任何 API Key 或明文凭证；
-- 所有提取的摩擦样本、审计日志与守卫命中记录落盘前均经过敏感信息脱敏（脱敏基于规则匹配，不能保证覆盖所有格式的敏感信息）；
-- 所有不可信会话数据在提议 prompt 中使用 `<untrusted_episode_data>` 隔离，禁止注入提权或削弱安全护栏；
-- 对 `AGENTS.md` 和 MCP 记忆只读，绝不写入，也不把它们的全文复制进记忆仓库；
-- 记忆完全隔离在 `~/.dsh/rsi/` 中，绝不修改你的业务仓库或其 git 状态。
-
----
-
-## 已知局限
-
-- **数据少时结论慢**：效果判断依赖会话数量。一个项目会话很少时，大多数条目会长期停留在"数据不足"。
-- **记住不等于做到**：有的规则写进了记忆，模型在长会话中仍可能违背。复发率报告会把这类条目标为"暂无差异"，可以先用只记录守卫观察，再决定是否升级为拦截。
-- **审核依赖模型**：审核模型也会出错。高风险的类别始终交给你确认，自动生效的条目有试用期兜底。
-- **语言**：文本类信号目前只识别中文措辞。
+- **Session excerpts are sent to the model**: when proposing and reviewing memory, redacted session excerpts (your words, tool call arguments, error messages) are sent to the model provider configured in dsh, and nowhere else.
+- **Memory may contain details of your environment**, such as host addresses, SSH user names and directory paths. They are stored only in `~/.dsh/rsi/` on your machine, injected into the system prompt of relevant sessions, and therefore also sent to the model provider along with those sessions. Use `/rsi-forget` to remove any entry you do not want kept.
+- It never reads `~/.dsh/.credentials.yaml` and never writes API keys or plaintext credentials to disk.
+- Extracted friction samples, audit logs and guard hits are redacted before they are written to disk. Redaction is rule-based and cannot catch every format of sensitive data.
+- Untrusted session data is isolated in `<untrusted_episode_data>` in proposal prompts, so it cannot be used to escalate privileges or weaken guardrails.
+- `AGENTS.md` and MCP memory are only read, never written, and their full text is never copied into the memory repository.
+- All memory stays in `~/.dsh/rsi/`; the plugin never modifies your project repositories or their git state.
 
 ---
 
-## 开发
+## Known limitations
+
+- **Little data means slow verdicts**: effectiveness depends on the number of sessions. In a project with few sessions, most entries stay at "not enough data" for a long time.
+- **Remembering is not the same as complying**: some rules are in memory, yet the model may still break them in long sessions. The recurrence report marks such entries "no difference yet"; you can watch them with a shadow guard first, then decide whether to turn it into a real guard.
+- **The reviewer is a model**: it can be wrong. High-risk kinds always go to you, and automatically applied entries are protected by the trial period.
+- **Language**: text-based signals currently recognize Chinese phrasing only.
+
+---
+
+## Development
 
 ```bash
 npm install
-npm test            # 单元测试
-npm run typecheck   # 类型检查
+npm test            # unit tests
+npm run typecheck   # type check
 ```
 
-集成测试和集成类型检查需要本机有 deepseek-harness（dsh）源码，默认位置是 `~/deepseek-harness`，其他位置请设置 `DSH_ROOT`：
+The integration tests and integration type check need a local deepseek-harness (dsh) source checkout, at `~/deepseek-harness` by default; set `DSH_ROOT` if it lives elsewhere:
 
 ```bash
-npm run typecheck:integration   # 先根据 dsh 源码生成 tsconfig.integration.json
+npm run typecheck:integration   # first generates tsconfig.integration.json from the dsh source
 npm run test:integration
 ```
 
-其他离线工具：
+Other offline tools:
 
-| 命令 | 用途 |
+| Command | Purpose |
 |---|---|
-| `npm run rsi:report` | 效果报告（不调用模型） |
-| `npm run rsi:external` | 查看每个作用域读到了哪些 `AGENTS.md` / MCP 记忆，以及疑似重复的条目（不调用模型） |
-| `npm run rsi:probe` | 重放验证：在问题发生前的那一刻，分别在有、无某条记忆的情况下让模型预测下一步动作，比较重复犯错的比例 |
-| `npm run rsi:improve-proposer` | 手动跑一轮提议者改进 |
-| `npm run rsi:bench` | 实验性离线评测；回放式 benchmark 已停用，结果不作为效果依据 |
+| `npm run rsi:report` | Effectiveness report (no model calls) |
+| `npm run rsi:external` | Show which `AGENTS.md` / MCP memory sources each scope reads, and entries that look like duplicates of them (no model calls) |
+| `npm run rsi:probe` | Replay probe: at the moment just before a recorded problem, ask the model for its next action with and without a memory entry, and compare how often it repeats the mistake |
+| `npm run rsi:improve-proposer` | Run one proposer-improvement round by hand |
+| `npm run rsi:bench` | Experimental offline evaluation; the replay benchmark is retired and its results are not evidence of effectiveness |
 
 ---
 
-## 许可证
+## License
 
 [MIT](LICENSE)
