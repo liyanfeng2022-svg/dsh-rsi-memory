@@ -1,0 +1,7 @@
+node_modules/
+dist/
+/analysis/
+*.log
+.DS_Store
+tsconfig.integration.json
+/lib/

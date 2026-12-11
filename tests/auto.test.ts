@@ -1,0 +1,331 @@
+/**
+ * Unit tests for silent automatic evolution: model gate, trial rollback, forget.
+ */
+
+import * as assert from 'node:assert/strict'
+import * as fs from 'node:fs'
+import * as os from 'node:os'
+import * as path from 'node:path'
+import { describe, it } from 'node:test'
+import { enqueuePendingPatch, listPendingPatches } from '../src/commands/approve.ts'
+import { activeAdoptions, readAdoptionEvents, readAdoptions } from '../src/evolution/adoption.ts'
+import { gatePendingPatch } from '../src/evolution/auto.ts'
+import type { LlmClient } from '../src/evolution/llm-client.ts'
+import type { SessionFriction } from '../src/evolution/report.ts'
+import { readReviewLog } from '../src/evolution/review-log.ts'
+import { toLedgerEpisode } from '../src/evolution/session-ledger.ts'
+import { applyTrialDecisions, evaluateTrials } from '../src/evolution/trial.ts'
+import type { FrictionEpisode, ProposedPatch } from '../src/types.ts'
+
+function tmpRsi(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-auto-'))
+}
+
+const reviewer = (out: object): LlmClient => ({ complete: async () => JSON.stringify(out) })
+
+const memoryPatch = (content: string, target = '1_declarative_memory.md'): ProposedPatch => ({
+  scope: 'domain',
+  target,
+  op: 'append',
+  content,
+  rationale: '用户重复说过',
+  evidenceEpisodeIds: ['s#rep-1'],
+})
+
+describe('model gate', () => {
+  it('applies approved patches as trial adoptions', async () => {
+    const dir = tmpRsi()
+    try {
+      const rec = enqueuePendingPatch(dir, 'c1', 'p-1', memoryPatch('- 不执行 git 命令'), new Date(), { topicKeys: ['domain:p-1|user_repeat|repeated_statements'] })
+      const res = await gatePendingPatch(dir, rec, reviewer({ decision: 'approve', reasons: [], comment: '' }))
+      assert.equal(res.action, 'approved')
+      assert.match(fs.readFileSync(path.join(dir, 'projects', 'p-1', '1_declarative_memory.md'), 'utf8'), /不执行 git 命令/)
+      const [adoption] = readAdoptions(dir)
+      assert.equal(adoption!.trial, true)
+      assert.equal(adoption!.content, '- 不执行 git 命令')
+      assert.equal(readReviewLog(dir)[0]!.by, 'gate')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('applies the reviewer correction on edit, records rejections, and leaves guards to the human', async () => {
+    const dir = tmpRsi()
+    try {
+      const a = enqueuePendingPatch(dir, 'c1', 'p-1', memoryPatch('- 模型 X 不可用，勿用'))
+      assert.equal((await gatePendingPatch(dir, a, reviewer({ decision: 'edit', reasons: ['临时状态，会过期'], comment: '', revisedContent: '- 模型 X 曾不可用（记录于 2026-10-27；恢复后失效）' }))).action, 'approved')
+      assert.match(fs.readFileSync(path.join(dir, 'projects', 'p-1', '1_declarative_memory.md'), 'utf8'), /记录于 2026-10-27/)
+
+      const b = enqueuePendingPatch(dir, 'c2', 'p-1', memoryPatch('- 只回复两个字'))
+      assert.equal((await gatePendingPatch(dir, b, reviewer({ decision: 'reject', reasons: ['临时指令被当成规则'], comment: '一次性测试' }))).action, 'rejected')
+      assert.deepEqual(listPendingPatches(dir).map(p => p.record.id), [])
+
+      const guard: ProposedPatch = {
+        ...memoryPatch(JSON.stringify({ id: 'g', toolName: 'bash', argMatchPattern: { regex: 'rm -rf /' }, rejectReason: '危险' }), '4_reflex_guards.json'),
+        errorSignature: { toolName: 'bash', callPattern: { badRegex: 'rm -rf /' } },
+      }
+      const g = enqueuePendingPatch(dir, 'c3', 'p-1', guard)
+      let called = false
+      const res = await gatePendingPatch(dir, g, { complete: async () => ((called = true), '{}') })
+      assert.equal(res.action, 'human')
+      assert.equal(called, false)
+      assert.equal(listPendingPatches(dir).length, 1)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('trial rollback', () => {
+  it('removes an entry whose targeted friction got worse and keeps the others', async () => {
+    const dir = tmpRsi()
+    try {
+      const keep = enqueuePendingPatch(dir, 'ck', 'p-1', memoryPatch('- 先写测试再实现'), new Date(), { topicKeys: ['domain:p-1|user_correction|domain_correction:project_requirement'] })
+      await gatePendingPatch(dir, keep, reviewer({ decision: 'approve', reasons: [], comment: '' }))
+      const bad = enqueuePendingPatch(dir, 'cb', null, { ...memoryPatch('- 改前先读'), scope: 'invariant', target: 'guardrails.md' }, new Date(), { topicKeys: ['invariant|edit_unread|file_not_read_before_modify'] })
+      await gatePendingPatch(dir, bad, reviewer({ decision: 'approve', reasons: [], comment: '' }))
+
+      const adoptedAt = Date.parse(readAdoptions(dir)[0]!.adoptedAt)
+      const ep = (signalType: FrictionEpisode['signalType']): FrictionEpisode => ({
+        sessionId: 's', episodeId: 'e', projectKey: 'p-1', signalType, severity: 'high', probeable: false, ptc: false, snapshotSeq: 1,
+        failedAction: { toolName: 'edit', args: {} },
+      })
+      const sessions: SessionFriction[] = [
+        ...Array.from({ length: 10 }, (_, i) => ({ sessionId: `b${i}`, projectKey: 'p-1', createdAt: adoptedAt - (i + 1) * 3600_000, episodes: [] })),
+        ...Array.from({ length: 12 }, (_, i) => ({ sessionId: `a${i}`, projectKey: 'p-1', createdAt: adoptedAt + (i + 1) * 3600_000, episodes: [toLedgerEpisode(ep('edit_unread'))] })),
+      ]
+      const later = new Date(adoptedAt + 20 * 3600_000)
+      const decisions = evaluateTrials(dir, sessions, later)
+      assert.deepEqual(decisions.map(d => d.action).sort(), ['keep', 'rollback'])
+      assert.equal(await applyTrialDecisions(dir, decisions, later), 1)
+
+      assert.doesNotMatch(fs.readFileSync(path.join(dir, 'invariant', 'guardrails.md'), 'utf8'), /改前先读/)
+      assert.deepEqual(activeAdoptions(dir).map(a => a.patchId), [keep.id])
+      assert.deepEqual(readAdoptionEvents(dir).map(e => e.event).sort(), ['kept', 'rolled_back'])
+      assert.ok(readReviewLog(dir).some(r => r.reasons?.includes('试用期无效')))
+      assert.deepEqual(evaluateTrials(dir, sessions, later), [])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('/rsi-memory and /rsi-forget', () => {
+  it('lists visible entries with trial status and forgets one by number, logging a lesson', async () => {
+    const { handleMemoryCommand, handleForgetCommand } = await import('../src/commands/memory.ts')
+    const dir = tmpRsi()
+    const projectDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-proj-'))
+    try {
+      const { resolveProjectKey } = await import('../src/loader/project-key.ts')
+      const key = resolveProjectKey(projectDir)!.key
+      const rec = enqueuePendingPatch(dir, 'c1', key, memoryPatch('- 不执行 git 命令'))
+      await gatePendingPatch(dir, rec, reviewer({ decision: 'approve', reasons: [], comment: '' }))
+      fs.mkdirSync(path.join(dir, 'user'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'user', 'preferences.md'), '## User Preferences\n\n- 用中文回答\n')
+
+      const invocation = (rawInput: string) => ({ agent: { session: { header: { cwd: projectDir } } }, rawInput }) as any
+      const list = await handleMemoryCommand({}, invocation(''), { rsiDir: dir })
+      assert.match(list.text, /1\. 用中文回答/)
+      assert.match(list.text, /2\. 不执行 git 命令（试用中）/)
+
+      const forgot = await handleForgetCommand({}, invocation('2'), { rsiDir: dir })
+      assert.equal(forgot.kind, 'success')
+      assert.doesNotMatch(fs.readFileSync(path.join(dir, 'projects', key, '1_declarative_memory.md'), 'utf8'), /不执行 git/)
+      assert.deepEqual(readAdoptionEvents(dir).map(e => e.event), ['forgotten'])
+      assert.ok(readReviewLog(dir).some(r => r.reasons?.includes('用户删除')))
+      assert.equal((await handleForgetCommand({}, invocation('不存在'), { rsiDir: dir })).kind, 'error')
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(projectDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('weekly self-improvement scheduling', () => {
+  it('is due only after a week and at least 10 new review outcomes', async () => {
+    const { isImprovementDue } = await import('../src/evolution/auto.ts')
+    const { appendReviewLog } = await import('../src/evolution/review-log.ts')
+    const dir = tmpRsi()
+    try {
+      const now = new Date('2026-11-10T00:00:00Z')
+      assert.equal(isImprovementDue(dir, now), false)
+      for (let i = 0; i < 10; i++) {
+        appendReviewLog(dir, { timestamp: 't', patchId: `p${i}`, decision: 'approve', by: 'gate', scope: 'user', target: 'preferences.md', contentPreview: 'x' })
+      }
+      assert.equal(isImprovementDue(dir, now), true)
+      fs.mkdirSync(path.join(dir, 'state'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'state', 'improve.json'), JSON.stringify({ lastRunAt: '2026-11-08T00:00:00Z', reviewCountAtLastRun: 0 }))
+      assert.equal(isImprovementDue(dir, now), false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('budget-aware proposing in automatic mode', () => {
+  const cluster = (id: string) => ({
+    clusterId: id, clusterKey: `user|user_correction|bash|${id}`, scope: 'user', projectKey: null, signalType: 'user_correction',
+    toolName: 'bash', normalizedFeature: id, severity: 'high', probeable: false, totalCount: 1, representatives: [],
+    allEpisodeIds: [`s#${id}`], sessionIds: ['s'],
+  }) as any
+  const proposer: LlmClient = {
+    complete: async () => JSON.stringify({ patches: [{ scope: 'user', target: 'preferences.md', op: 'append', content: '- 先给方案', rationale: '跨项目', evidenceEpisodeIds: ['s#a'] }] }),
+  }
+
+  it('runs the after-each hook once per proposed cluster', async () => {
+    const { createEvolutionQueue } = await import('../src/evolution/queue.ts')
+    const dir = tmpRsi()
+    try {
+      let hooks = 0
+      const q = createEvolutionQueue({}, { rsiDir: dir, llmClient: proposer, afterEachCluster: async () => void hooks++ })
+      q.enqueueClusters([cluster('a'), cluster('b')])
+      await q.drain()
+      assert.equal(hooks, 2)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('stops proposing inside the reserve but leaves the budget open for gating', async () => {
+    const { createEvolutionQueue } = await import('../src/evolution/queue.ts')
+    const { checkBudgetAllowance, recordTokenConsumption } = await import('../src/evolution/budget.ts')
+    const dir = tmpRsi()
+    try {
+      const budget = { dailyTokens: 1000, proposeReserveTokens: 300 }
+      recordTokenConsumption(dir, { inputTokens: 400, outputTokens: 400, totalTokens: 800 }, 'x', budget)
+      let calls = 0
+      const q = createEvolutionQueue({}, { rsiDir: dir, budget, llmClient: { complete: async (...a) => (calls++, proposer.complete(...a)) } })
+      q.enqueueClusters([cluster('a')])
+      await q.drain()
+      assert.equal(calls, 0)
+      assert.equal(checkBudgetAllowance(dir, undefined, budget).allowed, true)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('incremental history scan', () => {
+  it('scans everything first, then only new or changed session logs once the full scan completed', async () => {
+    const { mountAutoEvolution } = await import('../src/evolution/auto.ts')
+    const { readSessionSummaries } = await import('../src/evolution/session-ledger.ts')
+    const dir = tmpRsi()
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-sessions-'))
+    const writeSession = (id: string, createdAt: number, text: string) => {
+      const p = path.join(root, '--tmp-proj--', id)
+      fs.mkdirSync(p, { recursive: true })
+      const header = { type: 'session', version: 4, id, createdAt, cwd: '/tmp/proj-a', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }
+      const ev = { type: 'user/message', seq: 1, time: createdAt, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } }
+      fs.writeFileSync(path.join(p, 'session.v4.jsonl'), `${JSON.stringify(header)}\n${JSON.stringify(ev)}\n`)
+    }
+    writeSession('s1', 1000, '以后都先写测试、确认失败，再写实现')
+    writeSession('s2', 2000, '以后都先写测试、确认失败，再写实现')
+    const auto = mountAutoEvolution({}, { rsiDir: dir, sessionsRoot: root, startupDelayMs: 3_600_000, llmClient: { complete: async () => '{"patches":[]}' } })
+    try {
+      assert.ok((await auto.scanHistory()) > 0)
+      assert.equal(readSessionSummaries(dir).length, 2)
+      await auto.runCycle() // proposes everything queued, marking the full scan complete
+      assert.equal(await auto.scanHistory(), 0)
+      writeSession('s3', 3000, '以后都先写测试、确认失败，再写实现')
+      assert.ok((await auto.scanHistory()) > 0)
+      assert.equal(readSessionSummaries(dir).length, 3)
+    } finally {
+      auto.dispose()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('cross-process leadership', () => {
+  it('lets one owner hold the lease until it expires or is released', async () => {
+    const { tryAcquireLeadership, releaseLeadership } = await import('../src/evolution/leader.ts')
+    const dir = tmpRsi()
+    try {
+      const t = new Date('2026-10-27T10:00:00Z')
+      assert.equal(await tryAcquireLeadership(dir, 'web', t, 60_000), true)
+      assert.equal(await tryAcquireLeadership(dir, 'desktop', t, 60_000), false)
+      assert.equal(await tryAcquireLeadership(dir, 'web', new Date(t.getTime() + 30_000), 60_000), true) // renew
+      assert.equal(await tryAcquireLeadership(dir, 'desktop', new Date(t.getTime() + 120_000), 60_000), true) // web's lease lapsed
+      releaseLeadership(dir, 'web') // not the holder: no effect
+      assert.equal(await tryAcquireLeadership(dir, 'web', new Date(t.getTime() + 130_000), 60_000), false)
+      releaseLeadership(dir, 'desktop')
+      assert.equal(await tryAcquireLeadership(dir, 'web', new Date(t.getTime() + 140_000), 60_000), true)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('does no automatic work while another process leads', async () => {
+    const { mountAutoEvolution } = await import('../src/evolution/auto.ts')
+    const { tryAcquireLeadership } = await import('../src/evolution/leader.ts')
+    const dir = tmpRsi()
+    try {
+      await tryAcquireLeadership(dir, 'other-process')
+      enqueuePendingPatch(dir, 'c1', 'p-1', memoryPatch('- 不执行 git 命令'))
+      let calls = 0
+      const auto = mountAutoEvolution({}, { rsiDir: dir, startupDelayMs: 3_600_000, leaderOwner: 'me', llmClient: { complete: async () => (calls++, '{"decision":"approve","reasons":[],"comment":""}') } })
+      await auto.runCycle()
+      auto.dispose()
+      assert.equal(calls, 0)
+      assert.equal(listPendingPatches(dir).length, 1)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('memory compaction', () => {
+  it('rejects compactions that lose an entry and applies complete ones, keeping trial entries verbatim', async () => {
+    const { compactMemoryFile, validateCompaction } = await import('../src/evolution/compact.ts')
+    assert.deepEqual(validateCompaction('{"entries":[{"text":"- a","sources":[1]}],"dropped":[]}', 2), { ok: false, reason: 'entry 2 lost' })
+    assert.equal(validateCompaction('{"entries":[{"text":"- a","sources":[1]}],"dropped":[{"index":2}]}', 2).ok, false)
+
+    const dir = tmpRsi()
+    try {
+      const trial = enqueuePendingPatch(dir, 'ct', null, { ...memoryPatch('- 试用中的条目'), scope: 'user', target: 'preferences.md' })
+      await gatePendingPatch(dir, trial, reviewer({ decision: 'approve', reasons: [], comment: '' }))
+      const file = path.join(dir, 'user', 'preferences.md')
+      fs.writeFileSync(file, `## User Preferences\n\n- 先给方案再动手\n- 动手前先给出方案并等确认\n- 用中文回答\n- 试用中的条目\n`)
+      const llm: LlmClient = {
+        complete: async () =>
+          JSON.stringify({ entries: [{ text: '- 先给方案，确认后再动手', sources: [1, 2] }, { text: '- 用中文回答', sources: [3] }], dropped: [] }),
+      }
+      const res = await compactMemoryFile(dir, { file, label: 'user/preferences.md', budget: 500 }, llm)
+      assert.equal(res.compacted, true)
+      const text = fs.readFileSync(file, 'utf8')
+      assert.match(text, /^## User Preferences/)
+      assert.match(text, /- 先给方案，确认后再动手\n- 用中文回答/)
+      assert.match(text, /- 试用中的条目/)
+      assert.doesNotMatch(text, /动手前先给出方案并等确认/)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('recency-first proposing', () => {
+  it('proposes the cluster with the most recent session first among equal severity', async () => {
+    const { createEvolutionQueue } = await import('../src/evolution/queue.ts')
+    const dir = tmpRsi()
+    try {
+      const order: string[] = []
+      const c = (id: string, session: string, count: number) => ({
+        clusterId: id, clusterKey: `user|user_correction|bash|${id}`, scope: 'user', projectKey: null, signalType: 'user_correction',
+        toolName: 'bash', normalizedFeature: id, severity: 'high', probeable: false, totalCount: count, representatives: [],
+        allEpisodeIds: [`${session}#1`], sessionIds: [session],
+      }) as any
+      const times: Record<string, number> = { old: 1000, recent: 9000 }
+      const q = createEvolutionQueue({}, {
+        rsiDir: dir,
+        sessionTime: id => times[id],
+        llmClient: { complete: async (_s, _m, o) => (order.push(String(o?.tag)), '{"patches":[]}') },
+      })
+      q.enqueueClusters([c('old-big', 'old', 9), c('recent-small', 'recent', 1)])
+      await q.drain()
+      assert.deepEqual(order, ['recent-small', 'old-big'])
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

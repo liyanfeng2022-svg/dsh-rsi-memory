@@ -1,0 +1,4 @@
+# Local overlay for mounting dsh-rsi-memory into dsh (`dsh --patch ./cordis.patch.yml`)
+- insert:
+    - id: rsi-memory
+      name: './src/index.ts'

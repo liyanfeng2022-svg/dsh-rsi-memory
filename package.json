@@ -1,0 +1,76 @@
+{
+  "name": "dsh-rsi-memory",
+  "version": "0.1.0",
+  "description": "Self-evolving RSI & Harness² memory and guardrail plugin for DeepSeek Harness (dsh)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git"
+  },
+  "homepage": "https://github.com/liyanfeng2022-svg/dsh-rsi-memory#readme",
+  "bugs": {
+    "url": "https://github.com/liyanfeng2022-svg/dsh-rsi-memory/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh-plugin",
+    "rsi",
+    "agent-memory",
+    "guardrails",
+    "self-improvement"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.js.map",
+    "lib/**/*.d.ts",
+    "bundle.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.0-rc.2"
+    },
+    "bundle": {
+      "patch": "./bundle.patch.yml"
+    }
+  },
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "rsi:analyze": "node --experimental-transform-types src/analysis/cli.ts",
+    "rsi:propose": "node --experimental-transform-types src/evolution/propose-cli.ts",
+    "rsi:review": "node --experimental-transform-types src/evolution/review-cli.ts",
+    "rsi:report": "node --experimental-transform-types src/evolution/report-cli.ts",
+    "rsi:probe": "node --experimental-transform-types src/evolution/probe-cli.ts",
+    "rsi:calibrate": "node --experimental-transform-types src/evolution/calibrate-cli.ts",
+    "rsi:gate": "node --experimental-transform-types src/evolution/gate-cli.ts",
+    "rsi:external": "node --experimental-transform-types src/evolution/external-cli.ts",
+    "rsi:improve-proposer": "node --experimental-transform-types src/evolution/improve-cli.ts",
+    "rsi:bench": "node --experimental-transform-types src/bench/bench-cli.ts",
+    "test": "node --experimental-transform-types --test tests/*.test.ts",
+    "typecheck": "tsc --noEmit",
+    "typecheck:integration": "node --experimental-transform-types scripts/gen-dsh-paths.ts && tsc -p tsconfig.integration.json --noEmit",
+    "test:integration": "node --experimental-transform-types --test tests/integration/*.test.ts",
+    "prepare": "npm run build"
+  },
+  "dependencies": {
+    "yaml": "^2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "typescript": "^5.9.3"
+  }
+}

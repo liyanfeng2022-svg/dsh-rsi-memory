@@ -1,0 +1,6 @@
+# Bundle patch of the installed dsh-rsi-memory package: inserts its plugin row into the
+# profile. Applied through the `dsh.bundle.patch` manifest field, so
+# `dsh plugin --profile web add dsh-rsi-memory` (or `add link:<this repo>`) is all it takes.
+- insert:
+    - id: rsi-memory
+      name: dsh-rsi-memory
