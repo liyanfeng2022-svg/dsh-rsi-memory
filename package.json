@@ -35,6 +35,7 @@
     "lib/**/*.d.ts",
     "bundle.patch.yml",
     "README.md",
+    "README.en.md",
     "LICENSE"
   ],
   "dsh": {
