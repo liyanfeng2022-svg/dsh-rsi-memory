@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git"
+    "url": "git+https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git"
   },
   "homepage": "https://github.com/liyanfeng2022-svg/dsh-rsi-memory#readme",
   "bugs": {

@@ -49,7 +49,15 @@ DeepSeek Harness（dsh）的自进化记忆与护栏插件。它从你真实的�
 
 需要 Node.js 22.19+ 或 24+，以及 dsh 0.2.0-rc.2 及以上版本。
 
-目前尚未发布到 npm，请从源码安装：
+从 npm 安装：
+
+```bash
+dsh plugin --profile web add dsh-rsi-memory
+```
+
+把 `web` 换成你实际使用的 profile（默认 CLI profile 可去掉 `--profile web`）。安装后重启 `dsh` 即可生效。
+
+如需从源码安装：
 
 ```bash
 git clone https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git
@@ -58,9 +66,7 @@ npm install && npm run build
 dsh plugin --profile web add link:$(pwd)
 ```
 
-把 `web` 换成你实际使用的 profile。安装后重启 `dsh` 即可生效。更新时执行 `git pull && npm run build`，然后重启 `dsh`。
-
-发布到 npm 之后，也可以直接执行 `dsh plugin --profile web add dsh-rsi-memory` 安装。
+源码安装更新时执行 `git pull && npm run build`，然后重启 `dsh`。
 
 ---
 

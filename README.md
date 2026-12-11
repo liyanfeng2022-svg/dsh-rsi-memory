@@ -49,7 +49,15 @@ A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds
 
 Requires Node.js 22.19+ or 24+, and dsh 0.2.0-rc.2 or later.
 
-The plugin is not on npm yet. Install it from source:
+Install from npm:
+
+```bash
+dsh plugin --profile web add dsh-rsi-memory
+```
+
+Replace `web` with the profile you use (or omit `--profile web` for the default CLI profile). Restart `dsh` to load the plugin.
+
+To install from source instead:
 
 ```bash
 git clone https://github.com/liyanfeng2022-svg/dsh-rsi-memory.git
@@ -58,9 +66,7 @@ npm install && npm run build
 dsh plugin --profile web add link:$(pwd)
 ```
 
-Replace `web` with the profile you use. Restart `dsh` to load the plugin. To update, run `git pull && npm run build`, then restart `dsh`.
-
-Once it is published to npm, `dsh plugin --profile web add dsh-rsi-memory` will also work.
+To update a source install, run `git pull && npm run build`, then restart `dsh`.
 
 ---
 
