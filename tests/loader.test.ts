@@ -568,8 +568,12 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         },
       )
 
+      // Let fs.watchFile take its baseline stat first, then wait for the change (CI runners are slow).
+      await new Promise(resolve => setTimeout(resolve, 200))
       touchSkillsVersion(rsiDir)
-      await new Promise(resolve => setTimeout(resolve, 300))
+      for (let waited = 0; pollInvalidateCalls < 1 && waited < 3000; waited += 50) {
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
       assert.ok(
         pollInvalidateCalls >= 1,
         `Expected polling fallback on .skills-version to trigger invalidate, got ${pollInvalidateCalls}`,
