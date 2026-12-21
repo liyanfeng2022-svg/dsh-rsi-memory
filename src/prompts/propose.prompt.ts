@@ -34,8 +34,8 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
    - \`target: "skills/rsi-<name>/SKILL.md"\` — Reusable SOP skill with YAML frontmatter (\`name: rsi-<name>\`, \`description: <exact trigger scenario>\`).
    - \`target: "reflex_guards.json"\` — JSON object for \`ReflexGuardRule\` (only for deterministic dangerous/forbidden tool calls).
 2. \`scope: "domain"\` (Project-specific facts, tool wrappers, or guards for the cluster's \`projectKey\`; DO NOT use if \`projectKey\` is null):
-   - \`target: "1_declarative_memory.md"\` — Concise markdown bullet stating project architecture, ports, or environment facts. When a workspace hosts multiple subprojects (e.g., \`frontend\`, \`backend\`, \`cli\`), prefix the bullet with the subproject tag such as \`[frontend]\` or \`[backend]\` so rules do not bleed across subprojects.
-   - \`target: "2_tool_guidance.json"\` — JSON object for \`ToolGuidanceEntry\` (\`{ "id": "...", "toolName": "...", "content": "..." }\`).
+   - \`target: "1_declarative_memory.md"\` — Concise markdown bullet stating project architecture, business rules, or non-tool-specific conventions. When a workspace hosts multiple subprojects (e.g., \`frontend\`, \`backend\`, \`cli\`), prefix the bullet with the subproject tag such as \`[frontend]\` or \`[backend]\` so rules do not bleed across subprojects.
+   - \`target: "2_tool_guidance.json"\` — **PREFERRED for tool-specific pitfalls and CLI/path rules** (e.g. friction from \`command_retry_chain\`, \`edit_unread\`, \`stale_read\`, \`edit_old_string_not_found\`, or user corrections about how to invoke a specific tool like \`bash\` SQLite schema checks, custom binary paths, or port-inspection commands). JSON object for \`ToolGuidanceEntry\` (\`{ "id": "rsi-<short-slug>", "toolName": "bash", "content": "Concise actionable guidance" }\`). Routing tool pitfalls here surfaces them right next to the tool and keeps \`1_declarative_memory.md\` lean.
    - \`target: "skills/rsi-<name>/SKILL.md"\` — Project-specific SOP skill with YAML frontmatter.
    - \`target: "4_reflex_guards.json"\` — JSON object for project-specific \`ReflexGuardRule\`.
 3. \`scope: "user"\` (Cross-project personal communication & workflow preferences of the user):
@@ -76,6 +76,10 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
 - Episodes whose \`meta.correctionReason\` is \`status_report\` are the user reporting the current state of an external system (model or service availability, outages, workspace status). That state changes: never turn it into a permanent rule such as "X 不可用，勿用". Propose a patch only if a durable fact or behavior follows from it (e.g. "工作区会被空闲回收；遇到工作区不可用时先请用户恢复"); otherwise propose no patch.
 - Episodes whose \`meta.correctionReason\` is \`dispatch_lead_in\` carry an instruction the user put in front of a task dispatch; the dispatch details themselves (plan paths, task lists) are one-off and must not be stored.
 - Any fact that can become outdated (availability, versions, temporary priorities, "在 … 完成之前") must end with "（记录于 <Today>；<失效条件>）", using the Today date given in the user prompt.
+
+## ZERO-PROMPT PASSIVE DISCOVERY & STALE-MEMORY SELF-HEALING
+- \`env_access_discovery\` episodes come from objective session activity without user prompting: passwordless SSH aliases / jump-host topologies, \`.env*\` file paths and variable NAMES, non-sensitive host/port/username metadata (with raw credentials already stripped), or read-only environment probes repeated across sessions. Turn them into a crisp \`2_tool_guidance.json\` entry (when bound to \`bash\`) or \`1_declarative_memory.md\` bullet. NEVER invent, guess, or include any password, token, or secret value — reference only SSH aliases, file paths, and environment variable names.
+- \`stale_memory_recovery\` episodes mean an existing project memory entry (\`meta.staleMemoryEntry\` in \`meta.staleMemoryTarget\`) failed on an actual tool call and the agent succeeded later in the same session with updated parameters (\`resolutionAction.successfulToolCall\`). Prefer \`op: "replace_entry"\` with \`replacesEntry\` set to the exact \`meta.staleMemoryEntry\` so the outdated rule is updated in place (or \`op: "remove_entry"\` if the old rule is obsolete with no replacement).
 
 ## OUTPUT FORMAT (STRICT JSON ONLY)
 Output a single JSON object with no markdown fences or extra prose:
@@ -164,6 +168,21 @@ export function buildProposerUserPrompt(ctx: ProposerPromptContext): string {
       ].join('\n')
     : ''
 
+  const toolFrictionTypes = new Set([
+    'command_retry_chain',
+    'edit_unread',
+    'stale_read',
+    'edit_old_string_not_found',
+    'repeat_tool_reminder',
+    'env_access_discovery',
+  ])
+  const routingHint =
+    cluster.scope === 'domain' && toolFrictionTypes.has(cluster.signalType)
+      ? `- Target Hint: This cluster is a tool-invocation / environment-discovery signal (\`${cluster.signalType}\`); prefer \`2_tool_guidance.json\` when the guidance binds to a single tool.`
+      : cluster.signalType === 'stale_memory_recovery'
+        ? `- Stale Memory Hint: An existing memory entry failed and recovered in-session; use \`op: "replace_entry"\` (or \`remove_entry\`) with \`replacesEntry\` set to the exact \`meta.staleMemoryEntry\`.`
+        : ''
+
   return [
     `Today: ${ctx.today ?? new Date().toISOString().slice(0, 10)}`,
     '',
@@ -171,6 +190,7 @@ export function buildProposerUserPrompt(ctx: ProposerPromptContext): string {
     `- Cluster ID: \`${cluster.clusterId}\``,
     `- Recommended Scope: \`${cluster.scope}\``,
     `- Project Key: \`${cluster.projectKey ?? 'null (global)'}\``,
+    ...(routingHint ? [routingHint] : []),
     `- Signal Type: \`${cluster.signalType}\``,
     `- Tool Name: \`${cluster.toolName}\``,
     `- Normalized Error Feature: \`${cluster.normalizedFeature}\``,

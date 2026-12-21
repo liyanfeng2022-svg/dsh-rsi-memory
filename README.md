@@ -123,6 +123,8 @@ The plugin parses dsh session logs directly, without calling a model. It extract
 | `edit_no_match` / `edit_multi_match` | `old_string` not found, or matching several places | `old_string was not found` |
 | `repeat_tool_reminder` | Repeating an identical tool call | Issuing a command with exactly the same arguments again |
 | `command_retry_chain` | The same command failing and being retried | The same install command failing repeatedly |
+| `env_access_discovery` | Zero-prompt safe access map & repeated environment discovery (0 secrets stored) | Passwordless SSH aliases/jump hosts, `.env` variable names (values discarded), or custom toolchain/SQLite probes repeated across sessions |
+| `stale_memory_recovery` | An active memory entry's path/port/identifier failed and recovered in-session | A remembered port or binary path failed and a new one succeeded → updates the stale entry via `replace_entry` |
 
 Each signal keeps its evidence: your words, the related tool call and its (redacted) arguments, and which session and project it came from. Repeated calls to polling tools (such as `wait_agent`, or MCP `check_run` / `get_status` tools) are normal and are not counted as friction.
 
@@ -323,6 +325,7 @@ Put an array of rules in `~/.dsh/rsi/projects/<project>/shadow_guards.json` (or 
 | `/rsi-memory` | Show active memory, the recurrence summary, patches waiting for confirmation (with diffs) and entries that may be stale |
 | `/rsi-remember <text>` | Write a lasting rule yourself, to the current project by default; add `--user` to store it as a personal preference. It skips proposal and review and is applied directly (caps and safety checks still apply), from the next session on |
 | `/rsi-forget <number or keyword>` | Delete a memory entry and record a lesson, so it is not learned again from old sessions |
+| `/rsi-diag` | Print a redacted diagnostic summary (versions, capacities, review/trial/compaction health) with no paths or memory text |
 | `/rsi-review` | List patches waiting for confirmation |
 | `/rsi-approve <id>` / `/rsi-reject <id>` | Approve or reject a pending patch |
 

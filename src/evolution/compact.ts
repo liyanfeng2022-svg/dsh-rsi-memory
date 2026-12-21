@@ -364,3 +364,104 @@ export async function tightenSingleEntry(
     return bullet
   }
 }
+
+function normalizeForDedupe(text: string): string {
+  return text
+    .replace(/^-\s*/, '')
+    .replace(/（记录于[^）]*）/g, '')
+    .replace(/\([^)]*recorded[^)]*\)/gi, '')
+    .toLowerCase()
+    .replace(/[\s\p{P}\p{S}]+/gu, '')
+}
+
+function charBigrams(s: string): Set<string> {
+  const out = new Set<string>()
+  if (s.length < 2) {
+    if (s) out.add(s)
+    return out
+  }
+  for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2))
+  return out
+}
+
+function extractNumbers(text: string): string[] {
+  return [...new Set((text.match(/\d+(?:\.\d+)?/g) ?? []))].sort()
+}
+
+function isCrossScopeDuplicate(projectBullet: string, globalBullet: string): boolean {
+  const normProj = normalizeForDedupe(projectBullet)
+  const normGlob = normalizeForDedupe(globalBullet)
+  if (!normProj || !normGlob) return false
+  // If numeric parameters differ (e.g. 60s vs 90s), treat as an intentional project override.
+  const projNums = extractNumbers(projectBullet)
+  const globNums = extractNumbers(globalBullet)
+  if (projNums.length > 0 && globNums.length > 0 && projNums.join(',') !== globNums.join(',')) {
+    return false
+  }
+  if (normProj === normGlob) return true
+  if (normProj.length >= 12 && normGlob.includes(normProj)) return true
+  const a = charBigrams(normProj)
+  const b = charBigrams(normGlob)
+  let inter = 0
+  for (const g of a) if (b.has(g)) inter++
+  const union = a.size + b.size - inter
+  return union > 0 && inter / union >= 0.72
+}
+
+/**
+ * Zero-token background cross-scope deduplication: removes project bullets that are already
+ * covered verbatim or near-verbatim by global `user/preferences.md` or `invariant/guardrails.md`
+ * (while preserving project entries with distinct numeric overrides).
+ */
+export async function deduplicateCrossScopeMemory(rsiDir: string): Promise<number> {
+  const globalFiles = [
+    path.join(rsiDir, 'user', 'preferences.md'),
+    path.join(rsiDir, 'invariant', 'guardrails.md'),
+  ]
+  const globalBullets: string[] = []
+  for (const f of globalFiles) {
+    if (!fs.existsSync(f)) continue
+    for (const line of fs.readFileSync(f, 'utf8').split(/\r?\n/)) {
+      const t = line.trim()
+      if (t.startsWith('- ')) globalBullets.push(t)
+    }
+  }
+  if (globalBullets.length === 0) return 0
+
+  const projectsDir = path.join(rsiDir, 'projects')
+  if (!fs.existsSync(projectsDir)) return 0
+
+  let removedTotal = 0
+  await withRsiLock(rsiDir, () => {
+    const changedFiles: string[] = []
+    for (const entry of fs.readdirSync(projectsDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue
+      const memFile = path.join(projectsDir, entry.name, '1_declarative_memory.md')
+      if (!fs.existsSync(memFile)) continue
+      const lines = fs.readFileSync(memFile, 'utf8').split(/\r?\n/)
+      let removedInFile = 0
+      const kept = lines.filter(line => {
+        const t = line.trim()
+        if (!t.startsWith('- ')) return true
+        if (globalBullets.some(g => isCrossScopeDuplicate(t, g))) {
+          removedInFile++
+          return false
+        }
+        return true
+      })
+      if (removedInFile > 0) {
+        fs.writeFileSync(memFile, `${kept.join('\n').replace(/\n+$/, '')}\n`, 'utf8')
+        changedFiles.push(memFile)
+        removedTotal += removedInFile
+      }
+    }
+    if (changedFiles.length > 0) {
+      commitRsiChange(
+        rsiDir,
+        changedFiles,
+        `chore(rsi): deduplicate ${removedTotal} cross-scope redundant project entr${removedTotal === 1 ? 'y' : 'ies'}`,
+      )
+    }
+  })
+  return removedTotal
+}

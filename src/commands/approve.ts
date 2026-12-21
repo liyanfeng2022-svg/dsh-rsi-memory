@@ -573,6 +573,7 @@ export async function handleApproveCommand(
       scope: effectivePatch.scope,
       target: effectivePatch.target,
       contentPreview: effectivePatch.content.trim().slice(0, 200),
+      ...(parsed.editedContent !== undefined ? { originalPreview: record.patch.content.trim().slice(0, 200) } : {}),
     })
 
     const pathsToCommit = [targetPath, expPath, adoptionPath, reviewLogPath]

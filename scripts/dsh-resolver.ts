@@ -129,11 +129,10 @@ export function dump(data) {
 }
 `),
   chokidar: toDataUrl(`
-export default {
-  watch() {
-    return { on() { return this }, close: async () => {} }
-  }
+export function watch() {
+  return { on() { return this }, close: async () => {} }
 }
+export default { watch }
 `),
   zod: toDataUrl(`
 function makeSchema(transformFn, shapeObj) {
@@ -176,6 +175,13 @@ function makeSchema(transformFn, shapeObj) {
     partial() { return schema },
     required() { return schema },
     catchall() { return schema },
+    pipe() { return schema },
+    brand() { return schema },
+    catch() { return schema },
+    trim() { return schema },
+    regex() { return schema },
+    startsWith() { return schema },
+    endsWith() { return schema },
     transform(fn) {
       const prev = transformFn
       return makeSchema(v => ( v === null || v === undefined ? v : fn(prev ? prev(v) : v) ), schema.shape)
@@ -218,6 +224,21 @@ export const z = {
   tuple() { return makeSchema() },
   lazy(fn) { return makeSchema(v => fn()._parse(v)) },
   custom() { return makeSchema() },
+  instanceof() { return makeSchema() },
+  intersection() { return makeSchema() },
+  void() { return makeSchema() },
+  date() { return makeSchema() },
+  bigint() { return makeSchema() },
+  symbol() { return makeSchema() },
+  map() { return makeSchema() },
+  set() { return makeSchema() },
+  function() { return makeSchema() },
+  promise() { return makeSchema() },
+  coerce: {
+    string() { return makeSchema(v => String(v)) },
+    number() { return makeSchema(v => Number(v)) },
+    boolean() { return makeSchema(v => Boolean(v)) },
+  },
 }
 export default z
 `),
@@ -242,6 +263,25 @@ module.registerHooks({
       const resolved = resolveCandidateFile(path.resolve(dshRoot, targetRel))
       if (resolved) {
         return { url: pathToFileURL(resolved).href, shortCircuit: true }
+      }
+    }
+    if (specifier.startsWith('@deepseek-ai/')) {
+      const parts = specifier.split('/')
+      if (parts.length > 2) {
+        const pkgName = `${parts[0]}/${parts[1]}`
+        const subRel = parts.slice(2).join('/')
+        const baseTarget = pathsMap[`${pkgName}/*`]?.[0] ?? pathsMap[pkgName]?.[0]
+        if (baseTarget) {
+          const baseDir = baseTarget.endsWith('/*')
+            ? baseTarget.slice(0, -2)
+            : baseTarget.endsWith('/index.ts')
+              ? path.dirname(baseTarget)
+              : baseTarget
+          const resolved = resolveCandidateFile(path.resolve(dshRoot, baseDir, subRel))
+          if (resolved) {
+            return { url: pathToFileURL(resolved).href, shortCircuit: true }
+          }
+        }
       }
     }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && context.parentURL?.startsWith('file://')) {

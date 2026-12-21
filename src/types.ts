@@ -26,6 +26,8 @@ export type FrictionSignalType =
   | 'negative_rating'      // message-feedback 中的“踩”，或审批 rejected（弱信号，仅作加权）
   | 'user_repeat'          // 用户在另一个会话里重复说了已经说过的信息（“说过的事不用再说”的核心信号）
   | 'user_statement'       // 用户主动交代、明确要求长期遵守的信息（“记住”“以后”“每次都”“一律”）
+  | 'env_access_discovery' // 零口述客观观察：免密 SSH 别名/跳板拓扑、.env 变量名地图、跨会话重复环境摸底（0 明文密钥）
+  | 'stale_memory_recovery'// 零口述自动保鲜：按已有记忆中的路径/端口/标识符调用报错，同会话改用新参数成功后自动触发 replace_entry
 
 export interface FrictionEpisode {
   sessionId: string
@@ -102,6 +104,12 @@ export interface FrictionEpisode {
      * correcting the agent: such facts change and must be stored dated and expiring, if at all.
      */
     correctionReason?: string
+    /** env_access_discovery: category key such as `ssh_alias:oc17`, `env_keys:.env.local`, `toolchain:pytest` */
+    discoveryCategory?: string
+    /** stale_memory_recovery: exact existing memory bullet/entry that failed and should be replaced via replace_entry */
+    staleMemoryEntry?: string
+    /** stale_memory_recovery: target file of the stale entry (`1_declarative_memory.md` or `2_tool_guidance.json`) */
+    staleMemoryTarget?: string
   }
 }
 

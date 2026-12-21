@@ -147,6 +147,16 @@ export function computeNormalizedErrorFeature(ep: FrictionEpisode): string {
       return 'repeated_statements'
     case 'user_statement':
       return statementTopicFeature(ep)
+    case 'env_access_discovery':
+      return ep.meta?.discoveryCategory ?? 'env_access_map'
+    case 'stale_memory_recovery': {
+      const target = ep.meta?.staleMemoryTarget ?? '1_declarative_memory.md'
+      const lineHash = createHash('sha256')
+        .update((ep.meta?.staleMemoryEntry ?? '').trim())
+        .digest('hex')
+        .slice(0, 8)
+      return `stale_memory:${target}:${lineHash}`
+    }
   }
 }
 

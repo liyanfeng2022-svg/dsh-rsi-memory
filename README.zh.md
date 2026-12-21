@@ -123,6 +123,8 @@ flowchart LR
 | `edit_no_match` / `edit_multi_match` | `old_string` 对不上，或匹配到多处 | `old_string was not found` |
 | `repeat_tool_reminder` | 原样重复同一个调用 | 连续发出参数完全相同的命令 |
 | `command_retry_chain` | 同一个命令反复失败重试 | 同一条安装命令连续失败 |
+| `env_access_discovery` | 零口述安全入口地图与跨会话重复环境摸底（0 密钥落盘） | 免密 SSH 别名/跳板拓扑、`.env` 变量名地图（丢弃值），或跨会话重复探测的工具链路径与 SQLite 表结构 |
+| `stale_memory_recovery` | 按已有记忆中的路径/端口/标识符调用报错并在同会话自愈 | 记忆里的旧端口或旧路径失效、当场改用新入口成功后，自动通过 `replace_entry` 更新旧记忆 |
 
 每条信号都会保留证据：你的原话、相关的工具调用和参数（已脱敏）、发生在哪个会话、哪个项目。轮询类工具（如 `wait_agent`、MCP 的 `check_run` / `get_status`）的重复调用属于正常行为，不计为摩擦。
 
@@ -323,6 +325,7 @@ npm run rsi:report -- --rsi-dir ~/.dsh/rsi
 | `/rsi-memory` | 查看当前生效的记忆、复发率摘要、待确认的补丁（含 diff）和可能已过期的条目 |
 | `/rsi-remember <内容>` | 自己写入一条长期规则，默认写入当前项目；加 `--user` 写入个人偏好。跳过提议和审核，直接生效（仍受上限和安全检查约束），从下一个会话开始生效 |
 | `/rsi-forget <编号或关键词>` | 删除一条记忆，并记为教训，避免以后又从旧会话里学回来 |
+| `/rsi-diag` | 输出完全脱敏的插件诊断摘要（版本、容量、审核/回滚/压缩健康度，不含路径与记忆正文） |
 | `/rsi-review` | 列出待确认的补丁 |
 | `/rsi-approve <id>` / `/rsi-reject <id>` | 批准或驳回一个待确认的补丁 |
 

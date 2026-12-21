@@ -634,11 +634,29 @@ export function buildHostBatchPatch(args: BatchProposeArgs, runnerUrl: string): 
  * stored keys (`~/.dsh/.credentials.yaml`) have loaded; otherwise the first model call races
  * that async load and the provider falls back to the bare process environment.
  */
-export function buildHostRunnerPatch(runnerUrl: string, id: string, config: unknown): string {
+function resolveHostHmrRowId(dshRoot?: string): string {
+  if (dshRoot) {
+    try {
+      const webPatch = path.join(dshRoot, 'packages', 'bundle', 'web-app', 'cordis.patch.yml')
+      if (fs.existsSync(webPatch)) {
+        const text = fs.readFileSync(webPatch, 'utf8')
+        if (/\bid:\s*client-hmr\b/.test(text) && !/\bid:\s*hmr\b/.test(text)) {
+          return 'client-hmr'
+        }
+      }
+    } catch {
+      // fall back to legacy row id
+    }
+  }
+  return 'hmr'
+}
+
+export function buildHostRunnerPatch(runnerUrl: string, id: string, config: unknown, dshRoot?: string): string {
+  const hmrId = resolveHostHmrRowId(dshRoot)
   return stringifyYaml([
     { id: 'webserver', disabled: true },
     { id: 'web-runtime', disabled: true },
-    { id: 'hmr', disabled: true },
+    { id: hmrId, disabled: true },
     { insert: [{ id, name: runnerUrl, inject: ['llm', 'appExit', 'credentials'], config }] },
   ])
 }
@@ -658,7 +676,7 @@ export async function runInHost(dshRoot: string, runnerFile: string, id: string,
   const runnerUrl = new URL(runnerFile.replace(/\.ts$/, ext), import.meta.url).href
   const patchDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-rsi-host-'))
   const patchPath = path.join(patchDir, 'runner.patch.yml')
-  fs.writeFileSync(patchPath, buildHostRunnerPatch(runnerUrl, id, config), 'utf8')
+  fs.writeFileSync(patchPath, buildHostRunnerPatch(runnerUrl, id, config, dshRoot), 'utf8')
   try {
     return await new Promise<number>((resolve, reject) => {
       const child = spawn(process.execPath, [bin, 'web', '--patch', patchPath], { stdio: 'inherit' })

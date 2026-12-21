@@ -150,6 +150,15 @@ export interface HostLlmServiceLike {
   resolveConfig?(cfg?: { provider?: string; model?: string }): {
     config?: { provider?: string; model?: string }
   }
+  /** dsh 0.3.0+ LlmRuntime model metadata lookup replacing legacy `resolveConfig`. */
+  resolveModelInfo?(
+    provider: string,
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    reasoning?: { efforts?: ReadonlyArray<{ id: string } | string> }
+    reasoningEfforts?: readonly string[]
+  }>
 }
 
 export interface HostLlmClientOptions extends AuditLoggerOptions {
@@ -323,10 +332,24 @@ export function createHostLlmClient(
 
       // Only pass reasoningEffort when the resolved model explicitly declares support for it
       // (see commit 5317ce9: hand-declared models without reasoningEfforts reject explicit effort).
+      // Supports both dsh 0.3.0+ (`await llm.resolveModelInfo(provider, model)`) and dsh 0.2.x (`llm.resolveConfig`).
       const requestedEffort = opts.reasoningEffort ?? options.reasoningEffort
       let effectiveEffort: string | undefined = undefined
       if (requestedEffort !== undefined) {
-        if (typeof (llm as any).resolveConfig === 'function') {
+        if (typeof (llm as any).resolveModelInfo === 'function') {
+          try {
+            const resolved: any = await (llm as any).resolveModelInfo(provider, model, opts.signal)
+            const rawEfforts: unknown = resolved?.reasoning?.efforts ?? resolved?.reasoningEfforts
+            if (Array.isArray(rawEfforts)) {
+              const ids = rawEfforts.map((e: any) => (typeof e === 'string' ? e : e?.id)).filter(Boolean)
+              if (ids.includes(requestedEffort)) {
+                effectiveEffort = requestedEffort
+              }
+            }
+          } catch {
+            effectiveEffort = undefined
+          }
+        } else if (typeof (llm as any).resolveConfig === 'function') {
           try {
             const resolved: any = (llm as any).resolveConfig({ provider, model })
             const declared: unknown =
@@ -340,7 +363,7 @@ export function createHostLlmClient(
             effectiveEffort = undefined
           }
         } else if (options.reasoningEffort !== undefined && opts.reasoningEffort === undefined) {
-          // Preserve explicit client-level config in environments/tests without resolveConfig.
+          // Preserve explicit client-level config in environments/tests without resolveModelInfo/resolveConfig.
           effectiveEffort = options.reasoningEffort
         }
       }

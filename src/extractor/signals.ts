@@ -506,6 +506,8 @@ export function isEpisodeProbeable(
     case 'negative_rating':
     case 'user_repeat':
     case 'user_statement':
+    case 'env_access_discovery':
+    case 'stale_memory_recovery':
       return false
   }
 }

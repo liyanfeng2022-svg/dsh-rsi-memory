@@ -14,12 +14,18 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
   const brandString = (s: string): any => rawBrandString(s)
   const { default: SystemPrompt, renderPrompt } = await import('@deepseek-ai/dsh-system-prompt')
   const { default: Tools, defineTool } = await import('@deepseek-ai/dsh-tools')
-  const ToolExecutorNative = await import('@deepseek-ai/dsh-tool-executor-native')
+  const ToolRootNative: any = await import('@deepseek-ai/dsh-tool-registry-native').catch(() =>
+    import('@deepseek-ai/dsh-tool-executor-native' as string),
+  )
   const { default: Skills } = await import('@deepseek-ai/dsh-skill')
   const SkillFilesystem = await import('@deepseek-ai/dsh-skill-filesystem')
   const ToolSkill = await import('@deepseek-ai/dsh-tool-skill')
-  const { default: SessionStore, SessionSeq } = await import('@deepseek-ai/dsh-session')
+  const { SessionSeq, default: LegacySessionStore } = (await import('@deepseek-ai/dsh-session')) as any
+  const SessionStoreMod: any = await import('@deepseek-ai/dsh-session-store').catch(() => null)
+  const SessionStore = SessionStoreMod?.default ?? LegacySessionStore
   const { default: SessionProjectionRegistry } = await import('@deepseek-ai/dsh-session-projection')
+  const TestKitMod: any = await import('@deepseek-ai/dsh-agent-loop-testkit' as string).catch(() => null)
+  const MemorySessionDataService = TestKitMod?.MemorySessionDataService
   const { default: WorkingDirectoryService } = await import('@deepseek-ai/dsh-working-directory')
   const { default: AgentRegistry, assembleContextFor } = await import('@deepseek-ai/dsh-agent')
   const { default: AgentLoop } = await import('@deepseek-ai/dsh-agent-loop')
@@ -100,9 +106,11 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
       },
     } as any
 
+    if (MemorySessionDataService) await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(SystemPrompt, { personaPrefix: 'You are DeepSeek Harness.' })
     await ctx.plugin(Tools)
-    await ctx.plugin(ToolExecutorNative)
+    await ctx.plugin(ToolRootNative)
     await ctx.plugin(Skills)
     await ctx.plugin(SkillFilesystem, {
       dshHome,
@@ -111,7 +119,6 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
     })
     await ctx.plugin(ToolSkill)
     await ctx.plugin(SessionStore)
-    await ctx.plugin(SessionProjectionRegistry)
     await ctx.plugin(WorkingDirectoryService, { defaultDirectory: defaultCwd })
     await ctx.plugin(AgentRegistry)
     await ctx.plugin(AgentLoop)
@@ -229,10 +236,12 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
       const handleA = await ctx.agents.create({
         sessionId: brandString('sess-project-a'),
         meta: { cwd: projACwd },
+        agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
       })
       const handleB = await ctx.agents.create({
         sessionId: brandString('sess-project-b'),
         meta: { cwd: projBCwd },
+        agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
       })
 
       // 3. Verify Section Ordering in Session A: 550 -> 560 -> 990 -> 1000 (tool:bash) -> 9500
@@ -429,10 +438,12 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
       const handleA = await ctx.agents.create({
         sessionId: brandString('sess-skill-a'),
         meta: { cwd: projACwd },
+        agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
       })
       const handleB = await ctx.agents.create({
         sessionId: brandString('sess-skill-b'),
         meta: { cwd: projBCwd },
+        agentOptions: { provider: 'deepseek', model: 'deepseek-chat' },
       })
       const ac = new AbortController()
 
@@ -547,6 +558,8 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
       fs.writeFileSync(path.join(rsiDir, 'invariant', 'guardrails.md'), 'FIBER_GUARDRAIL_MARKER', 'utf8')
 
       const ctx = new Context()
+      if (MemorySessionDataService) await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
       await ctx.plugin(SystemPrompt, { personaPrefix: 'You are DeepSeek Harness.' })
       // Mount through ctx.plugin (a non-root fiber): direct `ctx.systemPrompt`
       // access without `inject` would throw here; the plugin must use ctx.get().
@@ -574,6 +587,8 @@ describe('Stage 1 End-to-End Integration with Real @deepseek-ai/* Services', asy
       fs.writeFileSync(path.join(rsiDir, 'invariant', 'guardrails.md'), 'HMR_RECOVERED_GUARDRAIL', 'utf8')
 
       const ctx = new Context()
+      if (MemorySessionDataService) await ctx.plugin(MemorySessionDataService)
+    await ctx.plugin(SessionProjectionRegistry)
       const spFiber1 = await ctx.plugin(SystemPrompt, { personaPrefix: 'You are DeepSeek Harness v1.' })
       const rsiFiber = await ctx.plugin(RsiMemoryPlugin as any, { rsiDir, homeDir: tmpRoot }).await()
 

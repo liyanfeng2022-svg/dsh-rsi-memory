@@ -326,7 +326,8 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
   const invStats = countBulletsAndTokens(path.join(rsiDir, 'invariant', 'guardrails.md'))
 
   const projectsDir = path.join(rsiDir, 'projects')
-  const projectRows: Array<{ label: string; bullets: number; tokens: number }> = []
+  const projectRows: Array<{ label: string; bullets: number; tokens: number; guidance: number }> = []
+  let totalToolGuidance = 0
   if (fs.existsSync(projectsDir)) {
     const dirs = fs
       .readdirSync(projectsDir, { withFileTypes: true })
@@ -336,8 +337,19 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
     for (let i = 0; i < dirs.length; i++) {
       const memFile = path.join(projectsDir, dirs[i]!, '1_declarative_memory.md')
       const stats = countBulletsAndTokens(memFile)
-      if (stats.bullets > 0 || stats.tokens > 0) {
-        projectRows.push({ label: `project-${i + 1}`, bullets: stats.bullets, tokens: stats.tokens })
+      let guidance = 0
+      const guidanceFile = path.join(projectsDir, dirs[i]!, '2_tool_guidance.json')
+      if (fs.existsSync(guidanceFile)) {
+        try {
+          const parsed = JSON.parse(fs.readFileSync(guidanceFile, 'utf8'))
+          if (Array.isArray(parsed)) guidance = parsed.length
+        } catch {
+          // ignore
+        }
+      }
+      totalToolGuidance += guidance
+      if (stats.bullets > 0 || stats.tokens > 0 || guidance > 0) {
+        projectRows.push({ label: `project-${i + 1}`, bullets: stats.bullets, tokens: stats.tokens, guidance })
       }
     }
   }
@@ -383,8 +395,9 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
     `- invariant/guardrails.md：${invStats.bullets} 条，~${invStats.tokens}/${INVARIANT_GUARDRAILS_TOKEN_BUDGET} tokens`,
     `- 项目记忆：${projectRows.length} 个活跃项目` +
       (projectRows.length > 0
-        ? `（${projectRows.map(r => `${r.label}: ${r.bullets}条/~${r.tokens}t`).join('；')}，单项目上限 ${PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET}t）`
+        ? `（${projectRows.map(r => `${r.label}: ${r.bullets}条/~${r.tokens}t${r.guidance > 0 ? `/工具引导${r.guidance}条` : ''}`).join('；')}，单项目上限 ${PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET}t）`
         : ''),
+    `- 工具引导（2_tool_guidance.json）：共 ${totalToolGuidance} 条`,
     '',
     '### 演进与审核健康度',
     `- 生效记忆：${adoptions.length} 条（试用中 ${inTrial} · 已保留 ${kept} · 自动回滚 ${rolledBack} · 人工遗忘 ${forgotten}）`,

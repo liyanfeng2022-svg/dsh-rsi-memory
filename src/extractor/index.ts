@@ -22,6 +22,18 @@ export {
   splitTopLevelShellSegments,
 } from './noise-filter.ts'
 export {
+  buildDiscoveryEpisodes,
+  detectStaleMemoryRecoveries,
+  extractEnvVarNamesOnly,
+  extractMemoryAnchors,
+  extractSafeEndpointFromCredentialMessage,
+  extractSessionDiscoveries,
+  parsePasswordlessSshTarget,
+  readDiscoveryIndex,
+  writeSessionDiscoveries,
+  type DiscoveryRecord,
+} from './passive-discovery.ts'
+export {
   isStandalonePasswordMessage,
   redactSensitiveText,
   redactUnknownValue,

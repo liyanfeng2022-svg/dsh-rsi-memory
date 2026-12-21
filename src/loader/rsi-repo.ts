@@ -41,6 +41,7 @@ export interface ProjectUsage {
 export const RSI_GITIGNORE_REQUIRED_LINES = [
   'traces/',
   'statements/',
+  'discoveries/',
   'state/',
   'analysis/',
   'pending/',

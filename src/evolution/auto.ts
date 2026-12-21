@@ -22,6 +22,13 @@ import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
 import type { LiveSessionLike } from '../extractor/index.ts'
 import { liveSessionToParsed } from '../extractor/index.ts'
 import {
+  buildDiscoveryEpisodes,
+  detectStaleMemoryRecoveries,
+  extractSessionDiscoveries,
+  readDiscoveryIndex,
+  writeSessionDiscoveries,
+} from '../extractor/passive-discovery.ts'
+import {
   buildStatementEpisodes,
   extractUserStatements,
   readStatementIndex,
@@ -41,7 +48,7 @@ import type { LlmClient } from './llm-client.ts'
 import { createHostLlmClient } from './llm-client.ts'
 import { resolvePatchTargetFilePath } from './probe-l0.ts'
 import { clusterFrictionEpisodes } from './cluster.ts'
-import { compactMemoryFile, memoryFiles, needsCompaction } from './compact.ts'
+import { compactMemoryFile, deduplicateCrossScopeMemory, memoryFiles, needsCompaction } from './compact.ts'
 import { checkFileBudgetForPatch } from './gate.ts'
 import { runImprovementRound } from './improve.ts'
 import { createEvolutionQueue } from './queue.ts'
@@ -115,6 +122,20 @@ export function statementEpisodesFor(rsiDir: string, session: ParsedSessionV4): 
   const episodes = buildStatementEpisodes(statements, index)
   writeSessionStatements(rsiDir, session.header.id, statements)
   return episodes
+}
+
+/** Zero-prompt passive discovery & stale-memory self-healing episodes for a session; updates discovery index. */
+export function passiveDiscoveryEpisodesFor(
+  rsiDir: string,
+  session: ParsedSessionV4,
+  homeDir?: string,
+): FrictionEpisode[] {
+  const discoveries = extractSessionDiscoveries(session, homeDir, rsiDir)
+  const prior = readDiscoveryIndex(rsiDir, session.header.id)
+  const discEpisodes = buildDiscoveryEpisodes(discoveries, prior)
+  writeSessionDiscoveries(rsiDir, session.header.id, discoveries)
+  const staleEpisodes = detectStaleMemoryRecoveries(session, rsiDir, homeDir)
+  return [...discEpisodes, ...staleEpisodes]
 }
 
 interface ScanState {
@@ -435,6 +456,7 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
             historyQueued = false
           }
           await compactFull()
+          await deduplicateCrossScopeMemory(rsiDir).catch(err => warn(`cross-scope dedupe failed: ${String(err)}`))
           await maybeImprove()
         } catch (err) {
           warn(`evolution cycle failed: ${String(err)}`)
@@ -469,10 +491,11 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
       if (disposed) return 0
       const friction = buildEpisodesFromSession(session, { deduplicateInherited: true, mergeSameStepParallel: true })
       const statements = statementEpisodesFor(rsiDir, session)
-      const summary = summarizeSession(session, [...friction, ...statements], file)
+      const passive = passiveDiscoveryEpisodesFor(rsiDir, session, options.homeDir)
+      const summary = summarizeSession(session, [...friction, ...statements, ...passive], file)
       writeSessionSummary(rsiDir, summary)
       remember({ ...summary, cwd: session.header.cwd })
-      episodes.push(...friction, ...statements)
+      episodes.push(...friction, ...statements, ...passive)
     }
     queue.enqueueEpisodes(episodes)
     historyQueued = full
@@ -533,10 +556,11 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
     try {
       const parsed = liveSessionToParsed(session)
       const statementEpisodes = statementEpisodesFor(rsiDir, parsed)
-      const summary = summarizeSession(parsed, [...frictionEpisodes, ...statementEpisodes])
+      const passiveEpisodes = passiveDiscoveryEpisodesFor(rsiDir, parsed, options.homeDir)
+      const summary = summarizeSession(parsed, [...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
       writeSessionSummary(rsiDir, summary)
       remember({ ...summary, cwd: parsed.header.cwd })
-      queue.enqueueEpisodes([...frictionEpisodes, ...statementEpisodes])
+      queue.enqueueEpisodes([...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
     } catch (err) {
       warn(`statement extraction failed: ${String(err)}`)
       queue.enqueueEpisodes(frictionEpisodes)
@@ -600,10 +624,11 @@ export async function evolveOffline(options: EvolveOfflineOptions): Promise<void
   for (const session of sorted) {
     const friction = buildEpisodesFromSession(session, { deduplicateInherited: true, mergeSameStepParallel: true })
     const statements = statementEpisodesFor(rsiDir, session)
-    const summary = summarizeSession(session, [...friction, ...statements])
+    const passive = passiveDiscoveryEpisodesFor(rsiDir, session)
+    const summary = summarizeSession(session, [...friction, ...statements, ...passive])
     writeSessionSummary(rsiDir, summary)
     sessionTimes.set(session.header.id, session.header.createdAt)
-    episodes.push(...friction, ...statements)
+    episodes.push(...friction, ...statements, ...passive)
   }
 
   const externalFor: NonNullable<EvolveOfflineOptions['externalMemoryFor']> =
