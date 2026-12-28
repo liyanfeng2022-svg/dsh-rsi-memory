@@ -103,6 +103,10 @@ describe('review lessons', () => {
     assert.match(text, /事实错误（1）/)
     assert.match(text, /\[reject\].*模型 X 不可用.*备注：实际可用/)
     assert.equal(summarizeReviewLessons([]), '')
+    // What the plugin turned down by itself is not the user's opinion.
+    const automatic = summarizeReviewLessons([{ ...base, by: 'gate', patchId: 'c', decision: 'reject', contentPreview: '- 端口 8080', note: '事实错误' }])
+    assert.match(automatic, /^自动审核共 1 条/)
+    assert.doesNotMatch(automatic, /用户|人工/)
   })
 })
 

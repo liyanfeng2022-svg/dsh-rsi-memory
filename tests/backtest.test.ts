@@ -113,6 +113,17 @@ describe('collectRecordedToolCalls', () => {
     const calls = collectRecordedToolCalls(s)
     assert.deepEqual(calls.map(c => [c.seq, c.failed]), [[3, false], [5, true], [7, true]])
   })
+
+  it('hides a password typed while logging in', () => {
+    const calls = collectRecordedToolCalls(session('s2', [
+      call(1, 1, 'a', 'bash', { command: "sshpass -p 'Harbor#771' ssh root@10.0.0.8 uptime" }),
+      result(2, 'a', '[exit code: 0]'),
+      call(3, 1, 'b', 'bash', { command: 'echo Harbor#771 > note.txt' }),
+      result(4, 'b', '[exit code: 0]'),
+    ]))
+    assert.equal(calls.length, 2)
+    assert.doesNotMatch(JSON.stringify(calls), /Harbor#771/)
+  })
 })
 
 describe('backtestPatch', () => {

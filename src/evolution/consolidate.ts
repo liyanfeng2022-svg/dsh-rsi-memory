@@ -15,6 +15,7 @@ import { enqueuePendingPatch, listPendingPatches } from '../commands/approve.ts'
 import { estimateMarkdownTokens } from '../commands/remember.ts'
 import type { PendingPatchRecord, ProposedPatch } from '../types.ts'
 import { ENTRY_MAX_TOKENS, tightenSingleEntry } from './compact.ts'
+import { mergeEvidence } from './evidence.ts'
 import type { LlmClient } from './llm-client.ts'
 import { validateProposedPatchL0 } from './probe-l0.ts'
 
@@ -64,8 +65,12 @@ export function buildMergedPatch(
   // patch to the model reviewer and it could take effect automatically.
   const conflicts = [...new Set(sources.map(s => s.patch.conflictsWith).filter((c): c is string => typeof c === 'string' && c.trim().length > 0))]
   const oversize = estimateMarkdownTokens(content) > ENTRY_MAX_TOKENS
+  const evidence = mergeEvidence(sources.map(({ patch: p }) => (p.quotes?.length ? { quotes: p.quotes, partial: p.quotesPartial === true } : null)))
   return {
     ...rest,
+    ...(evidence ? { quotes: evidence.quotes } : {}),
+    ...(evidence?.partial ? { quotesPartial: true } : {}),
+    ...(sameReplacement && sources.some(s => s.patch.supersedes) ? { supersedes: true } : {}),
     ...(sameReplacement ? { op: 'replace_entry' as const, replacesEntry: replaced } : { op: 'append' as const }),
     ...(conflicts.length > 0 ? { conflictsWith: conflicts.join('；') } : {}),
     ...(oversize ? { oversize: true } : {}),
@@ -85,7 +90,8 @@ export async function consolidatePendingPatches(
 
   const groups = new Map<string, Array<{ record: PendingPatchRecord; filePath: string }>>()
   for (const item of listPendingPatches(rsiDir)) {
-    if (!MERGEABLE_TARGETS.has(item.record.patch.target)) continue
+    // A merged patch adds text, so a removal cannot take part.
+    if (!MERGEABLE_TARGETS.has(item.record.patch.target) || item.record.patch.op === 'remove_entry') continue
     const key = groupKey(item.record)
     groups.set(key, [...(groups.get(key) ?? []), item])
   }

@@ -48,8 +48,30 @@ export function readReviewLog(rsiDir: string): ReviewLogEntry[] {
     })
 }
 
-/** Compact lessons for the proposer prompt: decision counts, rejection reasons, recent misses. */
+/** The reviewer's reason for turning down something the user asked for only once. */
+export const ONE_OFF = '临时指令被当成规则'
+
+/**
+ * Lessons from past reviews, with what the user decided apart from what the plugin decided by itself:
+ * only the first is the user's opinion. That something was asked for just once says nothing against
+ * it when it is asked for again, so those refusals are left out.
+ */
+export function reviewLessons(entries: readonly ReviewLogEntry[], maxExamples = 6): { byUser: string; automatic: string } {
+  const oneOff = (e: ReviewLogEntry) => !!(e.reasons?.includes(ONE_OFF) || e.note?.includes(ONE_OFF))
+  return {
+    byUser: summarize('用户审核', entries.filter(e => e.by === 'human'), maxExamples),
+    automatic: summarize('自动审核', entries.filter(e => e.by !== 'human' && !(e.decision === 'reject' && oneOff(e))), maxExamples),
+  }
+}
+
+/** Both kinds of lessons in one text, for the prompts that write proposals. */
 export function summarizeReviewLessons(entries: readonly ReviewLogEntry[], maxExamples = 6): string {
+  const { byUser, automatic } = reviewLessons(entries, maxExamples)
+  return [byUser, automatic].filter(Boolean).join('\n')
+}
+
+/** Decision counts, reasons for rejection and recent misses. */
+function summarize(label: string, entries: readonly ReviewLogEntry[], maxExamples: number): string {
   if (entries.length === 0) return ''
   const counts = new Map<string, number>()
   for (const e of entries) counts.set(e.decision, (counts.get(e.decision) ?? 0) + 1)
@@ -68,7 +90,7 @@ export function summarizeReviewLessons(entries: readonly ReviewLogEntry[], maxEx
     )
   }
   return [
-    `人工审核共 ${entries.length} 条：${[...counts].map(([d, n]) => `${d} ${n}`).join('，')}。`,
+    `${label}共 ${entries.length} 条：${[...counts].map(([d, n]) => `${d} ${n}`).join('，')}。`,
     reasons.size ? `不可用/需修改的原因：${[...reasons].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r}（${n}）`).join('，')}。` : '',
     ...misses.map(formatMiss),
   ]

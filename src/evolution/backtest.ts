@@ -23,6 +23,7 @@ import { listPendingPatches } from '../commands/approve.ts'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
 import { parseBashExitCode } from '../extractor/noise-filter.ts'
 import { redactSensitiveText } from '../extractor/redact.ts'
+import { harvestSessionSecrets, replaceKnownSecretsInValue } from '../extractor/secret-harvest.ts'
 import type { ParsedSessionV4, SessionEventRow } from '../sessions/reader.ts'
 import { getOwnEvents, loadAllV4Sessions } from '../sessions/reader.ts'
 import type { FrictionEpisode, PendingPatchRecord, ProposedPatch } from '../types.ts'
@@ -169,7 +170,7 @@ function eventText(ev: SessionEventRow): string {
 
 /** The session's own tool calls (inherited seed events skipped) with their outcome. */
 export function collectRecordedToolCalls(session: ParsedSessionV4): RecordedToolCall[] {
-  const events = getOwnEvents(session, true)
+  const events = replaceKnownSecretsInValue(getOwnEvents(session, true), harvestSessionSecrets(session))
   const calls = new Map<string, RecordedToolCall>()
   const order: RecordedToolCall[] = []
   for (const ev of events) {

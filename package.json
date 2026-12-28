@@ -1,7 +1,7 @@
 {
   "name": "dsh-rsi-memory",
-  "version": "0.3.0",
-  "description": "Self-evolving RSI & Harness² memory and guardrail plugin for DeepSeek Harness (dsh)",
+  "version": "0.4.0",
+  "description": "Self-evolving memory and guardrail plugin for DeepSeek Harness (dsh)",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -52,7 +52,7 @@
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node -e \"fs.rmSync('lib',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "rsi:analyze": "node --experimental-transform-types src/analysis/cli.ts",
     "rsi:propose": "node --experimental-transform-types src/evolution/propose-cli.ts",
     "rsi:review": "node --experimental-transform-types src/evolution/review-cli.ts",
@@ -65,7 +65,7 @@
     "rsi:bench": "node --experimental-transform-types src/bench/bench-cli.ts",
     "test": "node --experimental-transform-types --test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
-    "typecheck:integration": "node --experimental-transform-types scripts/gen-dsh-paths.ts && tsc -p tsconfig.integration.json --noEmit",
+    "typecheck:integration": "node --experimental-transform-types scripts/gen-dsh-paths.ts --typecheck",
     "test:integration": "node --experimental-transform-types --test tests/integration/*.test.ts",
     "prepare": "npm run build"
   },

@@ -32,7 +32,7 @@ describe('statement extraction', () => {
   it('keeps natural-language clauses and drops pasted output, commands and paths', () => {
     assert.equal(isNaturalLanguageClause('不执行 git 命令，日志写到 docs 目录下面'), true)
     assert.equal(isNaturalLanguageClause('root@host:~# systemctl restart gateway'), false)
-    assert.equal(isNaturalLanguageClause('sudo -u oneclaw-gw git -C /srv/oneclaw fetch origin'), false)
+    assert.equal(isNaturalLanguageClause('sudo -u app-svc git -C /srv/webapp fetch origin'), false)
     assert.equal(isNaturalLanguageClause('"users": [ { "id": 1 } ]'), false)
     assert.deepEqual(splitClauses('要求：\n1. 先写测试、确认失败；2. 不执行 git 命令；'), ['要求：', '先写测试、确认失败；', '不执行 git 命令；'].filter(c => c.length >= 8))
   })

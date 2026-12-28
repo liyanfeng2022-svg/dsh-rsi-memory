@@ -22,7 +22,7 @@ export interface LedgerEpisode {
 }
 
 /** Bump when the summary gains fields; older summaries are re-parsed by the next scan. */
-export const SESSION_SUMMARY_VERSION = 2
+export const SESSION_SUMMARY_VERSION = 3
 
 export interface SessionSummary {
   version?: number
@@ -34,11 +34,49 @@ export interface SessionSummary {
   /** Agent turns and tool calls, to normalize rates by activity. */
   turns?: number
   toolCalls?: number
+  /** Distinct `rsi-*` skill names invoked or read during this session (for cold-skill ROI & longitudinal telemetry). */
+  invokedRsiSkills?: string[]
   /** Source log, to skip unchanged sessions on the next scan. */
   filePath?: string
   mtimeMs?: number
   size?: number
   episodes: LedgerEpisode[]
+}
+
+/** Every time a `rsi-*` skill was loaded or its file read, in order. */
+export function rsiSkillCalls(session: ParsedSessionV4): Array<{ name: string; seq: number }> {
+  const found: Array<{ name: string; seq: number }> = []
+  for (const ev of getOwnEvents(session, true)) {
+    if (ev.type !== 'tool/call') continue
+    const toolName = String(ev.data?.name ?? '')
+    let args: Record<string, unknown> = {}
+    const rawArgs = ev.data?.arguments
+    if (typeof rawArgs === 'string') {
+      try {
+        const parsed = JSON.parse(rawArgs)
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed as Record<string, unknown>
+      } catch {
+        // ignore
+      }
+    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      args = rawArgs as Record<string, unknown>
+    }
+
+    if (toolName === 'skill') {
+      const candidate = String(args.skill ?? args.name ?? args.id ?? '').trim()
+      if (/^rsi-[a-z0-9-]+$/i.test(candidate)) found.push({ name: candidate.toLowerCase(), seq: ev.seq })
+    } else if (toolName === 'read') {
+      const fp = String(args.file_path ?? args.path ?? '')
+      const m = /(?:^|[/\\])skills[/\\](rsi-[a-z0-9-]+)[/\\]SKILL\.md$/i.exec(fp)
+      if (m?.[1]) found.push({ name: m[1].toLowerCase(), seq: ev.seq })
+    }
+  }
+  return found
+}
+
+/** Distinct `rsi-*` skill names loaded or invoked in a session's event stream. */
+export function extractInvokedRsiSkills(session: ParsedSessionV4): string[] {
+  return [...new Set(rsiSkillCalls(session).map(c => c.name))].sort()
 }
 
 export function toLedgerEpisode(ep: FrictionEpisode): LedgerEpisode {
@@ -56,6 +94,7 @@ export function summarizeSession(
   source?: { filePath: string; mtimeMs: number; size: number },
 ): SessionSummary {
   const own = getOwnEvents(session, true)
+  const invokedRsiSkills = extractInvokedRsiSkills(session)
   return {
     version: SESSION_SUMMARY_VERSION,
     sessionId: session.header.id,
@@ -64,6 +103,7 @@ export function summarizeSession(
     interactive: session.header.delegationDepth === 0 && session.header.parentSession === undefined && session.header.agentPreset !== undefined,
     turns: own.filter(e => e.type === 'turn/start').length,
     toolCalls: own.filter(e => e.type === 'tool/call').length,
+    ...(invokedRsiSkills.length > 0 ? { invokedRsiSkills } : {}),
     ...(source ?? {}),
     episodes: episodes.filter(e => e.severity !== 'low').map(toLedgerEpisode),
   }

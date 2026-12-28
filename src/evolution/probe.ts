@@ -14,6 +14,7 @@
 import { createHash } from 'node:crypto'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
 import { redactSensitiveText } from '../extractor/redact.ts'
+import { harvestSessionSecrets, replaceKnownSecretsInValue } from '../extractor/secret-harvest.ts'
 import type { ParsedSessionV4, SessionEventRow } from '../sessions/reader.ts'
 import type { FrictionEpisode, PendingPatchRecord } from '../types.ts'
 import type { LlmClient } from './llm-client.ts'
@@ -88,7 +89,8 @@ export function buildReplayContext(
   cutSeq: number,
   budgetChars: number = PROBE_TRANSCRIPT_BUDGET_CHARS,
 ): { system: string; transcript: string } {
-  const before = session.events.filter(e => e.seq < cutSeq)
+  // Before clipping: half a password is no longer recognized.
+  const before = replaceKnownSecretsInValue(session.events.filter(e => e.seq < cutSeq), harvestSessionSecrets(session))
   const systemEv = [...before].reverse().find(e => e.type === 'system/message')
   const system = textOf(systemEv?.data?.message?.content)
 

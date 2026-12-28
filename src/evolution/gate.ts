@@ -14,6 +14,7 @@
 
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { enqueuePendingPatch } from '../commands/approve.ts'
 import {
   estimateMarkdownTokens,
   PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET,
@@ -21,6 +22,8 @@ import {
 } from '../commands/remember.ts'
 import type { PendingPatchRecord } from '../types.ts'
 import type { MemoryFileRef } from './compact.ts'
+import type { LlmClient } from './llm-client.ts'
+import { checkOverturn } from './overturn.ts'
 import type { ProbeResult } from './probe.ts'
 import { INVARIANT_GUARDRAILS_TOKEN_BUDGET, resolvePatchTargetFilePath } from './probe-l0.ts'
 import type { CalibrationSummary, ReviewOutput } from './reviewer.ts'
@@ -122,4 +125,42 @@ export function decideGate(
   if (!probe) reasons.push('没有重放验证结果')
   else if (probe.verdict !== '有效') reasons.push(`重放验证：${probe.verdict}`)
   return { patchId: record.id, autoApprove: reasons.length === 0, reasons }
+}
+
+/** The reviewer's reason when a new entry says the same as an existing one, with something added. */
+const DUPLICATE = '与已有条目重复'
+
+/**
+ * Turn an addition into a replacement when the reviewer names the existing entry it takes the place
+ * of: either the user changed their mind, or the two were merged and the old words still hold.
+ * Only the user's own words may overturn memory, and the entry must really be in the file. The
+ * reviewer can mistake one more request for a change of mind too, so its word is checked as well.
+ * Returns the text to use when the old entry stays: without what the reviewer wrote against it.
+ */
+export async function replaceOverturnedEntry(
+  rsiDir: string,
+  record: PendingPatchRecord,
+  review: ReviewOutput,
+  memory: string,
+  llm: LlmClient,
+  now: Date = new Date(),
+): Promise<string | undefined> {
+  const fromUser = record.patch.evidenceEpisodeIds.some(id => id.endsWith('#habit'))
+  if (record.patch.op !== 'append' || !fromUser || !review.overturns) return
+  const bare = (line: string) => line.trim().replace(/^- /, '')
+  const named = bare(review.overturns)
+  const entry = memory.split(/\r?\n/).map(l => l.trim()).find(l => l.startsWith('- ') && bare(l) === named)
+  if (!entry) return
+  const content = review.decision === 'edit' && review.revisedContent ? review.revisedContent : record.patch.content
+  const words = (record.patch.quotes ?? []).map(q => q.message ?? q.text)
+  const { gone, memory: rewritten } = await checkOverturn(llm, content, [entry], words.length ? [...new Set(words)] : [record.patch.rationale], `review:${record.id}`)
+  if (!gone[0]) return rewritten ? `- ${rewritten}` : record.patch.content
+  const { topicKeys, mergedFrom } = record
+  // Same cluster, same id: the pending record itself becomes the replacement.
+  enqueuePendingPatch(rsiDir, record.clusterId, record.projectKey, {
+    ...record.patch, op: 'replace_entry', replacesEntry: entry, ...(review.reasons.includes(DUPLICATE) ? {} : { supersedes: true }),
+  }, now, {
+    ...(topicKeys ? { topicKeys } : {}),
+    ...(mergedFrom ? { mergedFrom } : {}),
+  })
 }

@@ -69,6 +69,7 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
 
 ## WHAT THE USER TOLD US (user_repeat / user_statement)
 - \`user_repeat\` episodes are statements the user had to write again in another session (\`meta.repeatSessions\` = how many sessions). The goal is that they never need to say them again: distill all representatives of the cluster into ONE concise entry (a short bullet list is fine) holding the durable rules and facts, in the user's wording where possible. Drop parts that only concern one task (specific task numbers, a single plan file, one-time status).
+- A question or a task the user gives again and again ("看一下 X 的版本号") is work to do, not information: propose no patch. These episodes never go to \`2_tool_guidance.json\`; what a tool can do shows in its results.
 - For \`scope: "user"\` keep only personal, cross-project preferences. Product or project details repeated outside a project folder are not user preferences: propose no patch for them.
 - \`user_statement\` episodes explicitly ask for lasting behavior ("记住 / 以后 / 每次都 / 一律"); store them if they are durable, and ignore quoted story text or the assistant's own words pasted back.
 
@@ -78,8 +79,12 @@ All friction episodes, tool arguments, command outputs, file snippets, and user 
 - Any fact that can become outdated (availability, versions, temporary priorities, "在 … 完成之前") must end with "（记录于 <Today>；<失效条件>）", using the Today date given in the user prompt.
 
 ## ZERO-PROMPT PASSIVE DISCOVERY & STALE-MEMORY SELF-HEALING
-- \`env_access_discovery\` episodes come from objective session activity without user prompting: passwordless SSH aliases / jump-host topologies, \`.env*\` file paths and variable NAMES, non-sensitive host/port/username metadata (with raw credentials already stripped), or read-only environment probes repeated across sessions. Turn them into a crisp \`2_tool_guidance.json\` entry (when bound to \`bash\`) or \`1_declarative_memory.md\` bullet. NEVER invent, guess, or include any password, token, or secret value — reference only SSH aliases, file paths, and environment variable names.
+- \`env_access_discovery\` episodes come from objective session activity without user prompting: \`.env*\` file paths and variable NAMES, or read-only environment probes repeated across sessions. Turn them into a crisp \`2_tool_guidance.json\` entry (when bound to \`bash\`) or \`1_declarative_memory.md\` bullet. NEVER invent, guess, or include any password, token, or secret value — reference only file paths and environment variable names.
+- Server addresses, ports, accounts and SSH key files are remembered separately on this machine. This memory is synced and exported, so never put them in a patch.
 - \`stale_memory_recovery\` episodes mean an existing project memory entry (\`meta.staleMemoryEntry\` in \`meta.staleMemoryTarget\`) failed on an actual tool call and the agent succeeded later in the same session with updated parameters (\`resolutionAction.successfulToolCall\`). Prefer \`op: "replace_entry"\` with \`replacesEntry\` set to the exact \`meta.staleMemoryEntry\` so the outdated rule is updated in place (or \`op: "remove_entry"\` if the old rule is obsolete with no replacement).
+  - \`<slug>\` MUST use lowercase ASCII letters, digits, and hyphens ONLY (no underscores), matching \`name: rsi-<slug>\` in the YAML frontmatter.
+  - \`description\` MUST state the exact trigger scenario in 1 concise sentence (e.g., when generating project plan docs under \`docs/plans/\` or running the Python venv + pytest verification pipeline).
+  - Keep the markdown body concise (150–500 tokens): include **When to Use**, **Standard Steps / Commands** (or **Document Section Skeleton**), and **Verification**, with zero secrets or task-specific one-off names.
 
 ## OUTPUT FORMAT (STRICT JSON ONLY)
 Output a single JSON object with no markdown fences or extra prose:
@@ -112,7 +117,7 @@ export interface ProposerPromptContext {
   currentMemoryFiles: Record<string, string>
   /** Relevant historical entries from EXPERIENCE.md */
   experienceNotes?: string
-  /** Summary of past human review outcomes (all scopes) */
+  /** Summary of past review outcomes, the user's and the automatic ones (all scopes) */
   reviewLessons?: string
   /** Contents of patches already pending review that this one must not duplicate */
   pendingPatchContents?: string[]
@@ -178,10 +183,10 @@ export function buildProposerUserPrompt(ctx: ProposerPromptContext): string {
   ])
   const routingHint =
     cluster.scope === 'domain' && toolFrictionTypes.has(cluster.signalType)
-      ? `- Target Hint: This cluster is a tool-invocation / environment-discovery signal (\`${cluster.signalType}\`); prefer \`2_tool_guidance.json\` when the guidance binds to a single tool.`
-      : cluster.signalType === 'stale_memory_recovery'
-        ? `- Stale Memory Hint: An existing memory entry failed and recovered in-session; use \`op: "replace_entry"\` (or \`remove_entry\`) with \`replacesEntry\` set to the exact \`meta.staleMemoryEntry\`.`
-        : ''
+        ? `- Target Hint: This cluster is a tool-invocation / environment-discovery signal (\`${cluster.signalType}\`); prefer \`2_tool_guidance.json\` when the guidance binds to a single tool.`
+        : cluster.signalType === 'stale_memory_recovery'
+          ? `- Stale Memory Hint: An existing memory entry failed and recovered in-session; use \`op: "replace_entry"\` (or \`remove_entry\`) with \`replacesEntry\` set to the exact \`meta.staleMemoryEntry\`.`
+          : ''
 
   return [
     `Today: ${ctx.today ?? new Date().toISOString().slice(0, 10)}`,
@@ -205,7 +210,7 @@ export function buildProposerUserPrompt(ctx: ProposerPromptContext): string {
     pendingBlock,
     '',
     ...(externalBlock ? [externalBlock, ''] : []),
-    `## Lessons From Human Review (all scopes — avoid what was rejected or had to be edited)`,
+    `## Lessons From Past Reviews (all scopes — avoid what the user rejected or edited; automatic decisions are only hints)`,
     ctx.reviewLessons?.trim() || '(none yet)',
     '',
     `## Prior Experience Ledger (EXPERIENCE.md — Avoid repeating rejected patterns!)`,

@@ -18,7 +18,7 @@ import { mountMemoryCommands } from './commands/memory.ts'
 import { mountRememberCommand } from './commands/remember.ts'
 import type { RsiBudgetConfig } from './evolution/budget.ts'
 import type { EvolutionQueueController } from './evolution/queue.ts'
-import { mountAutoEvolution } from './evolution/auto.ts'
+import { mountAutoEvolution, type SessionExtractConfig } from './evolution/auto.ts'
 import { createEvolutionQueue } from './evolution/queue.ts'
 import { mountRealtimeFrictionExtractor } from './extractor/index.ts'
 import { mountGlobalGuards, mountGlobalSections } from './loader/global.ts'
@@ -43,6 +43,14 @@ export interface RsiPluginConfig {
    * tokens within `budget.dailyTokens` (default 200k/day). `false` keeps memory static.
    */
   autoPropose?: boolean
+  /** Reading finished sessions with the model to learn habits; see `SessionExtractConfig`. */
+  extract?: SessionExtractConfig
+  /** Unattended correction: habits against the user's own past words, logins against connections, procedures against later runs (default on). */
+  selfCheck?: { enabled?: boolean }
+  /** Remember on this machine how to log in to the user's servers, never a password (default on). */
+  machineAccess?: { enabled?: boolean }
+  /** Keep ways of doing recurring tasks that worked, as skills that load on demand (default off). */
+  procedures?: { enabled?: boolean }
   /** Output cap per background model call (default 32768; reasoning models need room). */
   maxTokens?: number
   /** Delay before the startup history scan (default 60s). */
@@ -113,13 +121,13 @@ export function apply(ctx: any, config: RsiPluginConfig = {}): RsiPluginHandle {
   }
 
   ctx.inject(['systemPrompt'], (c: any) => {
-    mountGlobalSections(c.systemPrompt, opts)
+    mountGlobalSections(c.systemPrompt, { ...opts, machineAccess: config.machineAccess?.enabled !== false, correctLogins: config.selfCheck?.enabled !== false })
   })
   ctx.inject(['tools'], (c: any) => {
     mountGlobalGuards(c.tools, opts)
   })
   ctx.inject(['skills'], (c: any) => {
-    provider = mountRsiSkillProvider(c, opts)
+    provider = mountRsiSkillProvider(c, { ...opts, correctProcedures: config.selfCheck?.enabled !== false })
   })
   ctx.inject(['commands'], (c: any) => {
     mountRememberCommand(c, opts)
@@ -137,6 +145,10 @@ export function apply(ctx: any, config: RsiPluginConfig = {}): RsiPluginHandle {
         rsiDir,
         ...(config.budget !== undefined ? { budget: config.budget } : {}),
         ...(config.maxTokens !== undefined ? { maxTokens: config.maxTokens } : {}),
+        ...(config.extract !== undefined ? { extract: config.extract } : {}),
+        ...(config.selfCheck !== undefined ? { selfCheck: config.selfCheck } : {}),
+        ...(config.machineAccess !== undefined ? { machineAccess: config.machineAccess } : {}),
+        ...(config.procedures !== undefined ? { procedures: config.procedures } : {}),
         ...(config.startupDelayMs !== undefined ? { startupDelayMs: config.startupDelayMs } : {}),
         onWarn: warn,
       })
@@ -182,11 +194,17 @@ export * from './evolution/budget.ts'
 export * from './evolution/cluster.ts'
 export * from './evolution/external-memory.ts'
 export * from './evolution/llm-client.ts'
+export * from './evolution/portable-export.ts'
 export * from './evolution/probe-l0.ts'
+export * from './evolution/procedure-extract.ts'
+export * from './evolution/procedures.ts'
 export * from './evolution/propose-cli.ts'
 export * from './evolution/proposer.ts'
 export * from './evolution/queue.ts'
+export * from './evolution/roi.ts'
+export * from './evolution/sync.ts'
 export * from './extractor/index.ts'
+export * from './extractor/tool-runs.ts'
 export * from './loader/global.ts'
 export * from './loader/guard-compiler.ts'
 export * from './loader/project-key.ts'

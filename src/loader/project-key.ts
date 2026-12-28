@@ -35,6 +35,34 @@ function safeRealpath(targetPath: string): string {
 }
 
 /**
+ * Normalize a Git remote URL into a canonical, credential-free identifier (e.g. `github.com/owner/repo`)
+ * so the same repository checked out at different paths across macOS and Linux resolves to the same synced project.
+ * Strips any `user:token@`userinfo and `.git` suffix.
+ */
+export function normalizeGitRemoteUrl(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+
+  // SCP-like SSH syntax: `[user@]host:owner/repo(.git)`
+  const scpMatch = /^(?:[^@/\s]+@)?([A-Za-z0-9.-]+):([A-Za-z0-9._/-]+)$/.exec(trimmed)
+  if (scpMatch && !trimmed.includes('://')) {
+    const host = scpMatch[1]!.toLowerCase()
+    const repoPath = scpMatch[2]!.replace(/^\/+/, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase()
+    return repoPath ? `${host}/${repoPath}` : null
+  }
+
+  try {
+    const parsed = new URL(trimmed)
+    if (!parsed.hostname) return null
+    const host = parsed.hostname.toLowerCase()
+    const repoPath = parsed.pathname.replace(/^\/+/, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase()
+    return repoPath ? `${host}/${repoPath}` : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Inspect whether a directory is a git worktree (where `.git` is a file) or main git repo.
  */
 export function inspectGitDirStatus(cwd: string): {
@@ -42,6 +70,7 @@ export function inspectGitDirStatus(cwd: string): {
   isWorktree: boolean
   gitCommonDir?: string
   mainRoot?: string
+  remoteUrl?: string
 } {
   const resolvedCwd = safeRealpath(cwd)
   if (!fs.existsSync(resolvedCwd)) {
@@ -89,11 +118,25 @@ export function inspectGitDirStatus(cwd: string): {
       }
     }
 
+    let remoteUrl: string | undefined
+    try {
+      const rawRemote = execFileSync('git', ['config', '--get', 'remote.origin.url'], {
+        cwd: resolvedCwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim()
+      const normalized = normalizeGitRemoteUrl(rawRemote)
+      if (normalized) remoteUrl = normalized
+    } catch {
+      // repository without remote origin
+    }
+
     return {
       isGitRepo: true,
       isWorktree,
       gitCommonDir: absCommonDir,
       mainRoot,
+      ...(remoteUrl ? { remoteUrl } : {}),
     }
   } catch {
     return { isGitRepo: false, isWorktree: false }
@@ -133,6 +176,53 @@ export function findExistingProjectKeyByRoot(rsiDir: string, targetRoot: string)
       const hasMemory = fs.existsSync(decPath) && fs.readFileSync(decPath, 'utf8').trim().length > 0
       const createdAt = meta.createdAt ? Date.parse(meta.createdAt) : Number.MAX_SAFE_INTEGER
       matches.push({ key: meta.key || entry.name, hasMemory, createdAt: Number.isFinite(createdAt) ? createdAt : Number.MAX_SAFE_INTEGER })
+    } catch {
+      // ignore malformed meta.json
+    }
+  }
+  if (matches.length === 0) return null
+  matches.sort((a, b) => Number(b.hasMemory) - Number(a.hasMemory) || a.createdAt - b.createdAt)
+  return matches[0]!.key
+}
+
+/**
+ * Find an existing synced project key in `<rsiDir>/projects/<key>/meta.json` whose normalized
+ * `remoteUrl` matches `targetRemoteUrl` (cross-machine `dsh` project alignment).
+ */
+export function findExistingProjectKeyByRemoteUrl(rsiDir: string, targetRemoteUrl: string): string | null {
+  const canonical = normalizeGitRemoteUrl(targetRemoteUrl) ?? targetRemoteUrl.trim().toLowerCase()
+  if (!canonical) return null
+  const projectsDir = path.join(rsiDir, 'projects')
+  if (!fs.existsSync(projectsDir)) return null
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(projectsDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  const matches: Array<{ key: string; hasMemory: boolean; createdAt: number }> = []
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
+    const metaPath = path.join(projectsDir, entry.name, 'meta.json')
+    if (!fs.existsSync(metaPath)) continue
+    try {
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        key?: string
+        remoteUrl?: string
+        createdAt?: string
+        mergedInto?: string
+      }
+      if (meta.mergedInto || typeof meta.remoteUrl !== 'string' || !meta.remoteUrl) continue
+      const metaCanonical = normalizeGitRemoteUrl(meta.remoteUrl) ?? meta.remoteUrl.trim().toLowerCase()
+      if (metaCanonical !== canonical) continue
+      const decPath = path.join(projectsDir, entry.name, '1_declarative_memory.md')
+      const hasMemory = fs.existsSync(decPath) && fs.readFileSync(decPath, 'utf8').trim().length > 0
+      const createdAt = meta.createdAt ? Date.parse(meta.createdAt) : Number.MAX_SAFE_INTEGER
+      matches.push({
+        key: meta.key || entry.name,
+        hasMemory,
+        createdAt: Number.isFinite(createdAt) ? createdAt : Number.MAX_SAFE_INTEGER,
+      })
     } catch {
       // ignore malformed meta.json
     }
@@ -189,6 +279,7 @@ export function resolveProjectKey(
       kind: 'git',
       root: gitInfo.mainRoot,
       gitCommonDir: gitInfo.gitCommonDir,
+      ...(gitInfo.remoteUrl ? { remoteUrl: gitInfo.remoteUrl } : {}),
     }
   } else {
     const prefix = sanitizePrefix(path.basename(resolvedCwd))
@@ -203,9 +294,15 @@ export function resolveProjectKey(
   if (rsiDir) {
     const ownDir = path.join(rsiDir, 'projects', resolved.key)
     if (!fs.existsSync(ownDir)) {
-      const existingKey = findExistingProjectKeyByRoot(rsiDir, resolved.root)
-      if (existingKey) {
-        return { ...resolved, key: existingKey }
+      const existingByRoot = findExistingProjectKeyByRoot(rsiDir, resolved.root)
+      if (existingByRoot) {
+        return { ...resolved, key: existingByRoot }
+      }
+      if (resolved.remoteUrl) {
+        const existingByRemote = findExistingProjectKeyByRemoteUrl(rsiDir, resolved.remoteUrl)
+        if (existingByRemote) {
+          return { ...resolved, key: existingByRemote }
+        }
       }
     }
   }

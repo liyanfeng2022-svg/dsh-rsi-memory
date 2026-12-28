@@ -8,7 +8,8 @@
  */
 
 import * as fs from 'node:fs'
-import { commitRsiChange, withRsiLock } from '../loader/rsi-repo.ts'
+import * as path from 'node:path'
+import { commitRsiChange, touchSkillsVersion, withRsiLock } from '../loader/rsi-repo.ts'
 import type { AdoptionRecord } from './adoption.ts'
 import { activeAdoptions, appendAdoptionEvent, readAdoptionEvents } from './adoption.ts'
 import { resolvePatchTargetFilePath } from './probe-l0.ts'
@@ -71,6 +72,14 @@ export function evaluateTrials(rsiDir: string, sessions: readonly SessionFrictio
 export function removeEntryFromMemory(rsiDir: string, adoption: AdoptionRecord): string | null {
   const file = resolvePatchTargetFilePath(rsiDir, { scope: adoption.scope, target: adoption.target }, adoption.projectKey)
   if (!file || !fs.existsSync(file)) return null
+
+  if (adoption.target.startsWith('skills/')) {
+    const skillDir = path.dirname(file)
+    fs.rmSync(skillDir, { recursive: true, force: true })
+    touchSkillsVersion(rsiDir)
+    return file
+  }
+
   const content = (adoption.content ?? '').trim()
   if (!content) return null
   const text = fs.readFileSync(file, 'utf8')

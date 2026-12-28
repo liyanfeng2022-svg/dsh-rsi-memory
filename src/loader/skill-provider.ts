@@ -18,6 +18,7 @@ import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
 import { parse as parseYaml } from 'yaml'
+import { doubtText, PROCEDURE_PREFIX, procedureId, readProcedureState, standingOf } from '../evolution/procedure-state.ts'
 import { resolveProjectKey } from './project-key.ts'
 import { getDefaultRsiDir, isProjectArchived, touchSkillsVersion } from './rsi-repo.ts'
 
@@ -80,6 +81,8 @@ export interface RsiSkillProviderOptions {
   pollIntervalMs?: number
   /** Force polling .skills-version instead of recursive fs.watch (for testing or unsupported OS). */
   forcePolling?: boolean
+  /** Warn about procedures that failed when last followed, and leave out broken ones (default true). */
+  correctProcedures?: boolean
 }
 
 export interface MountedRsiSkillProvider {
@@ -268,22 +271,35 @@ export function createRsiSkillProvider(options: RsiSkillProviderOptions = {}) {
   const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir)
   const homeDir = options.homeDir ?? os.homedir()
 
+  /** How a procedure did when it was last followed on this machine; other skills are always good. */
+  const standing = (skill: { name: string; metadata?: Record<string, unknown> }, scope: string): Pick<ReturnType<typeof standingOf>, 'standing' | 'last'> => {
+    const saved = skill.metadata?.procedure as { learnedAt?: number } | undefined
+    if (options.correctProcedures === false || !saved || !skill.name.startsWith(PROCEDURE_PREFIX)) return { standing: 'good' }
+    return standingOf(readProcedureState(rsiDir).runs[procedureId(scope, skill.name)], saved.learnedAt ?? 0)
+  }
+  const inUse = (candidates: RsiSkillCandidate[], scope: string) =>
+    candidates.flatMap(c => {
+      const { standing: how, last } = standing(c, scope)
+      if (how === 'broken') return []
+      return how === 'doubtful' && last ? [{ ...c, description: `${c.description}（${doubtText(last)}）` }] : [c]
+    })
+
   return {
     name: RSI_SKILL_PROVIDER_NAME,
     async list(lookupOptions: SkillLookupOptionsLike = {}) {
       lookupOptions.signal?.throwIfAborted()
       const invariantSkillsDir = path.join(rsiDir, 'invariant', 'skills')
-      const invariantCandidates = scanSkillRootDir(invariantSkillsDir, 'invariant', options.onWarn)
+      const invariantCandidates = inUse(scanSkillRootDir(invariantSkillsDir, 'invariant', options.onWarn), 'invariant')
 
       let domainCandidates: RsiSkillCandidate[] = []
       if (lookupOptions.cwd !== undefined && lookupOptions.cwd.trim().length > 0) {
-        const projectKey = resolveProjectKey(lookupOptions.cwd, homeDir)
+        const projectKey = resolveProjectKey(lookupOptions.cwd, homeDir, rsiDir)
         if (
           projectKey !== null &&
           !isProjectArchived(rsiDir, projectKey.key, 180, options.now)
         ) {
           const domainSkillsDir = path.join(rsiDir, 'projects', projectKey.key, 'skills')
-          domainCandidates = scanSkillRootDir(domainSkillsDir, 'domain', options.onWarn)
+          domainCandidates = inUse(scanSkillRootDir(domainSkillsDir, 'domain', options.onWarn), projectKey.key)
         }
       }
 
@@ -314,6 +330,9 @@ export function createRsiSkillProvider(options: RsiSkillProviderOptions = {}) {
         const raw = fs.readFileSync(locator.path, 'utf8')
         const parsed = parseSkillMarkdownContent(raw, locator.path, options.onWarn)
         if (!parsed) return undefined
+        // <scope>/skills/<name>/SKILL.md
+        const { standing: how, last } = standing(parsed, path.basename(path.resolve(locator.directory, '..', '..')))
+        const doubt = how !== 'good' && last ? `> ${doubtText(last)}${last.error ? `。当时的报错：${last.error}` : ''}\n\n` : ''
         return {
           name: parsed.name,
           description: parsed.description,
@@ -324,7 +343,7 @@ export function createRsiSkillProvider(options: RsiSkillProviderOptions = {}) {
           resourceBase: { kind: 'directory', path: locator.directory },
           path: locator.path,
           ...(parsed.metadata !== undefined ? { metadata: parsed.metadata } : {}),
-          content: parsed.body,
+          content: `${doubt}${parsed.body}`,
         }
       } catch {
         return undefined

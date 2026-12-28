@@ -141,23 +141,41 @@ describe('/rsi-memory and /rsi-forget', () => {
   })
 })
 
-describe('weekly self-improvement scheduling', () => {
-  it('is due only after a week and at least 10 new review outcomes', async () => {
-    const { isImprovementDue } = await import('../src/evolution/auto.ts')
+describe('the proposer instructions', () => {
+  it('are not rewritten in the background', async () => {
+    const { mountAutoEvolution } = await import('../src/evolution/auto.ts')
     const { appendReviewLog } = await import('../src/evolution/review-log.ts')
     const dir = tmpRsi()
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-sessions-'))
+    const place = path.join(root, '--tmp-proj--', 's1')
+    fs.mkdirSync(place, { recursive: true })
+    const header = { type: 'session', version: 4, id: 's1', createdAt: 1000, cwd: '/tmp/proj-a', isSeeded: false, delegationDepth: 0, agentPreset: 'standard' }
+    // A failed tool call is what the improvement round used to replay its proposals on.
+    const data = [
+      [1, 'user/message', { source: { kind: 'user' }, content: [{ type: 'text', text: '以后都先写测试、确认失败，再写实现' }] }],
+      [2, 'turn/start', { turn: 0 }],
+      [3, 'tool/call', { turn: 0, step: 1, callId: 'c1', name: 'edit', arguments: '{"path":"a.ts"}' }],
+      [4, 'tool/result', { turn: 0, step: 1, error: { name: 'FsError', code: 'FS_NOT_OBSERVED' }, message: { toolCallId: 'c1', isError: true, content: [{ type: 'text', text: 'file has not been read' }] } }],
+      [5, 'turn/end', { turn: 0, reason: { kind: 'completed' } }],
+    ] as const
+    fs.writeFileSync(path.join(place, 'session.v4.jsonl'), [
+      header, ...data.map(([seq, type, d]) => ({ type, seq, time: 1000 + seq, data: d })),
+    ].map(e => `${JSON.stringify(e)}\n`).join(''))
+    for (let i = 0; i < 10; i++) {
+      appendReviewLog(dir, { timestamp: 't', patchId: `p${i}`, decision: 'approve', by: 'gate', scope: 'user', target: 'preferences.md', contentPreview: 'x' })
+    }
+    const tags: string[] = []
+    const llmClient = { complete: async (_s: string, _m: unknown, o?: { tag?: string }) => (tags.push(o?.tag ?? ''), '{"patches":[]}') }
+    const auto = mountAutoEvolution({}, { rsiDir: dir, sessionsRoot: root, startupDelayMs: 3_600_000, llmClient, extract: { enabled: false } })
     try {
-      const now = new Date('2026-11-10T00:00:00Z')
-      assert.equal(isImprovementDue(dir, now), false)
-      for (let i = 0; i < 10; i++) {
-        appendReviewLog(dir, { timestamp: 't', patchId: `p${i}`, decision: 'approve', by: 'gate', scope: 'user', target: 'preferences.md', contentPreview: 'x' })
-      }
-      assert.equal(isImprovementDue(dir, now), true)
-      fs.mkdirSync(path.join(dir, 'state'), { recursive: true })
-      fs.writeFileSync(path.join(dir, 'state', 'improve.json'), JSON.stringify({ lastRunAt: '2026-11-08T00:00:00Z', reviewCountAtLastRun: 0 }))
-      assert.equal(isImprovementDue(dir, now), false)
+      await auto.scanHistory()
+      await auto.runCycle()
+      assert.ok(tags.length > 0)
+      assert.deepEqual(tags.filter(t => t.startsWith('improve')), [])
     } finally {
+      auto.dispose()
       fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(root, { recursive: true, force: true })
     }
   })
 })

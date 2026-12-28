@@ -103,6 +103,15 @@ export function loadToolGuidanceSectionText(
   }
 }
 
+/**
+ * Says which project the entries belong to: the working directory may have any name (in a
+ * container often just /workspace), and an exception to a general habit must win over it.
+ */
+export function projectMemorySection(text: string, projectKey: string): string {
+  const name = projectKey.replace(/-[0-9a-f]{8}$/, '')
+  return `The entries below apply to the current project (\`${name}\`). Where one differs from User Preferences, follow the entry here.\n\n${text}`
+}
+
 function readDeclarativeMemoryText(filePath: string, onWarn?: (msg: string) => void): string {
   try {
     if (!fs.existsSync(filePath)) return ''
@@ -175,7 +184,7 @@ export function mountAgentScopeMemory(
           name: DOMAIN_DECLARATIVE_MEMORY_SECTION_NAME,
           order: DOMAIN_DECLARATIVE_MEMORY_ORDER,
           interpolate: false,
-          text: declarativeText,
+          text: projectMemorySection(declarativeText, projectKey.key),
         }),
       )
     }

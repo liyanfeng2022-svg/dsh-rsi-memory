@@ -10,7 +10,7 @@ import * as path from 'node:path'
 import { handleApproveCommand, listPendingPatches } from '../commands/approve.ts'
 import { loadAllV4Sessions } from '../sessions/reader.ts'
 import { recordTokenConsumption } from './budget.ts'
-import { decideGate, isAutoApprovableClass } from './gate.ts'
+import { decideGate, isAutoApprovableClass, replaceOverturnedEntry } from './gate.ts'
 import { createHostLlmClient } from './llm-client.ts'
 import { resolvePatchTargetFilePath } from './probe-l0.ts'
 import { probePatch } from './probe.ts'
@@ -57,6 +57,8 @@ export function apply(ctx: any, config: Config): void {
             target: record.patch.target,
             projectKey: record.projectKey,
             content: record.patch.content,
+            op: record.patch.op,
+            replacesEntry: record.patch.replacesEntry,
             rationale: record.patch.rationale,
             existingMemory,
           },
@@ -71,7 +73,8 @@ export function apply(ctx: any, config: Config): void {
 
         let applied = ''
         if (decision.autoApprove && args.apply) {
-          const res = await handleApproveCommand(record.id, { rsiDir: args.rsiDir, reviewedBy: 'gate' })
+          const instead = await replaceOverturnedEntry(args.rsiDir, record, review, existingMemory, llm)
+          const res = await handleApproveCommand(instead ? `${record.id} --edit ${instead}` : record.id, { rsiDir: args.rsiDir, reviewedBy: 'gate' })
           applied = res.kind === 'success' ? '  → 已自动合入' : `  → 合入失败：${res.text}`
         }
         console.log(

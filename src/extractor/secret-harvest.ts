@@ -6,6 +6,7 @@
  * 2. Values echoed inside askpass scripts (`cat > /tmp/askpass.sh ... echo 'secret'`, `echo "echo 'secret'" > ...askpass...`)
  * 3. Values assigned to password/secret variables (`PW=...`, `PASSWORD=...`, `PW=$(... || echo 'secret')`, `sshpass -p ...`, or JSON args with secret keys)
  * 4. Standalone credential messages sent by the user under authentication context (`hasAuthContext`)
+ * 5. Where a password stands in a command or next to an account in chat (`secret-detect.ts`)
  *
  * Then replaces every occurrence of any harvested secret across ALL fields of ALL `FrictionEpisode`s
  * in that session, even when the secret later appears in an irregular format (e.g. echoed raw in an error message).
@@ -13,7 +14,9 @@
 
 import type { ParsedSessionV4, SessionEventRow } from '../sessions/reader.ts'
 import type { FrictionEpisode } from '../types.ts'
+import { loginNames } from './logins.ts'
 import { isStandalonePasswordMessage, looksLikeSecretValue } from './redact.ts'
+import { chatSecrets, commandSecrets, LOGIN_COMMAND, statedSecrets, suspects } from './secret-detect.ts'
 
 const NON_SECRET_PLACEHOLDERS = new Set([
   'true',
@@ -197,6 +200,20 @@ export function harvestSessionSecrets(session: ParsedSessionV4): string[] {
   const secrets = new Set<string>()
   const events = session.events
 
+  const commandOf = (ev: SessionEventRow): string => {
+    if (ev.type !== 'tool/call' || ev.data?.name !== 'bash') return ''
+    try {
+      const args = typeof ev.data.arguments === 'string' ? JSON.parse(ev.data.arguments) : ev.data.arguments
+      return typeof args?.command === 'string' ? args.command : ''
+    } catch {
+      return ''
+    }
+  }
+  const commands = events.map(commandOf).filter(Boolean)
+  const names = new Set(commands.filter(c => /\b(?:ssh|scp|sftp)\b/.test(c)).flatMap(loginNames))
+  for (const command of commands) for (const s of [...commandSecrets(command), ...statedSecrets(command), ...suspects(command), ...suspects(command, LOGIN_COMMAND)]) if (!names.has(s)) secrets.add(s)
+  const loggingIn = commands.some(c => /\b(?:ssh|scp|sftp|sshpass)\b/.test(c))
+
   let turnHasAuthContext = false
 
   for (let i = 0; i < events.length; i++) {
@@ -237,6 +254,9 @@ export function harvestSessionSecrets(session: ParsedSessionV4): string[] {
         if (norm) secrets.add(norm)
       } else {
         harvestSecretsFromCommandOrText(userText, secrets)
+        for (const s of [...chatSecrets(userText, names), ...commandSecrets(userText)]) secrets.add(s)
+        // While logging in, a short message may hold the password without saying so.
+        if (loggingIn && userText.length < 200) for (const s of suspects(userText, /^/)) if (s.length >= 8 && !names.has(s)) secrets.add(s)
       }
       // Reset auth context after inspecting the user's response
       turnHasAuthContext = false

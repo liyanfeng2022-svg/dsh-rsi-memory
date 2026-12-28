@@ -277,7 +277,7 @@ describe('proposer prompt integration', () => {
       assert.ok(mcpText > mcpLabel, 'MCP label precedes its text')
       // The section appears after the pending-patches block, before review lessons.
       assert.ok(prompt.indexOf('<already_known_elsewhere>') > prompt.indexOf('Already Pending Patches'))
-      assert.ok(prompt.indexOf('<already_known_elsewhere>') < prompt.indexOf('Lessons From Human Review'))
+      assert.ok(prompt.indexOf('<already_known_elsewhere>') < prompt.indexOf('Lessons From Past Reviews'))
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

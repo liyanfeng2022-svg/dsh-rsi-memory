@@ -3,11 +3,9 @@
  *
  * 1. `env_access_discovery` ("Safe Access Map & Repeated Environment Discovery"):
  *    - Never stores or transmits secret/password/API-key values (0 bytes of secret persistence).
- *    - Captures passwordless SSH aliases & jump-host topologies (`ssh -J jump alias`) that succeeded.
  *    - Captures `.env*` file locations and variable NAMES only (e.g. `DATABASE_URL`, `SERVICE_API_KEY`),
  *      strictly discarding values on the right-hand side of `=`.
- *    - When a user pastes a raw credential in chat, strips the secret completely and retains only
- *      non-sensitive endpoint metadata (host/IP, port, username) if present.
+ *    - Leaves out how to log in to servers: that stays on this machine (`evolution/machine-access.ts`).
  *    - Tracks read-only environment probes across sessions (`<rsiDir>/discoveries/<sessionId>.jsonl`,
  *      gitignored) — custom binary/venv paths, SQLite `.schema` checks, listening port checks — and
  *      emits an episode once the same project repeats the same discovery in >= 2 sessions.
@@ -37,9 +35,9 @@ export interface DiscoveryRecord {
   projectKey: string
   time: number
   seq: number
-  /** Stable grouping key within a project, e.g. `ssh_alias:oc17`, `env_keys:.env.local`, ` probe:sqlite_schema` */
+  /** Stable grouping key within a project, e.g. `env_keys:.env.local`, `probe:sqlite_schema` */
   category: string
-  /** Whether a single session is high-confidence enough to propose immediately (e.g. `.env` credential map or stripped endpoint metadata). */
+  /** Whether a single session is high-confidence enough to propose immediately (e.g. `.env` credential map). */
   immediate: boolean
   toolName: string
   /** Redacted summary of what was discovered (contains ZERO secret values). */
@@ -168,137 +166,56 @@ function isEnvFileName(filePath: string): boolean {
   return /^\.env(?:\.[A-Za-z0-9._-]+)?$/i.test(base) && !/\.example$|\.sample$|\.template$/i.test(base)
 }
 
-/**
- * Parse passwordless SSH invocation from a bash command that succeeded without `sshpass`, `askpass`,
- * or piped secrets. Returns null if the command carried inline credentials.
- */
-export function parsePasswordlessSshTarget(
-  command: string,
-  knownSecrets: ReadonlySet<string>,
-): { target: string; user?: string; host: string; port?: string; jumpHost?: string } | null {
-  if (!/\bssh\b/.test(command)) return null
-  if (/\b(?:sshpass|askpass|sudo\s+-S)\b/i.test(command)) return null
-  if (/(?:echo|printf)\s+[^|]+\|\s*ssh\b/i.test(command)) return null
-  if (redactSensitiveText(command, { hasAuthContext: true }) !== command) return null
-  for (const s of knownSecrets) {
-    if (s.length >= 4 && command.includes(s)) return null
+const SAFE_CONFIG_IGNORED_BASENAMES = new Set([
+  'package.json',
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'tsconfig.json',
+  'tsconfig.build.json',
+  'meta.json',
+  'usage.json',
+])
+
+function isStructuredConfigFile(filePath: string): boolean {
+  const trimmed = filePath.trim()
+  const base = path.basename(trimmed).toLowerCase()
+  if (SAFE_CONFIG_IGNORED_BASENAMES.has(base)) return false
+  if (/(?:^|[/.])(?:config|settings|apphosting|docker-compose|compose|credentials-map)(?:\.[a-z0-9_-]+)*\.(?:ya?ml|toml|ini|json)$/i.test(trimmed)) {
+    return true
   }
-
-  const seg = command
-    .split(/[;&|]+/)
-    .map(s => s.trim())
-    .find(s => /^ssh\s+/.test(s))
-  if (!seg) return null
-
-  const tokens = seg.split(/\s+/).slice(1)
-  let port: string | undefined
-  let jumpHost: string | undefined
-  let destination: string | undefined
-
-  const flagsWithArg = new Set(['-p', '-J', '-i', '-l', '-o', '-F', '-b', '-c', '-D', '-E', '-L', '-R', '-W'])
-  let explicitUser: string | undefined
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i]!
-    if (tok === '-p' && tokens[i + 1]) {
-      port = tokens[++i]
-      continue
-    }
-    if (tok === '-J' && tokens[i + 1]) {
-      jumpHost = tokens[++i]
-      continue
-    }
-    if (tok === '-l' && tokens[i + 1]) {
-      explicitUser = tokens[++i]
-      continue
-    }
-    if (flagsWithArg.has(tok)) {
-      i++
-      continue
-    }
-    if (tok.startsWith('-')) continue
-    destination = tok.replace(/^['"]|['"]$/g, '')
-    break
-  }
-
-  if (!destination || destination.startsWith('$') || destination.includes('/')) return null
-  let user = explicitUser
-  let host = destination
-  const atIdx = destination.indexOf('@')
-  if (atIdx > 0) {
-    user = destination.slice(0, atIdx)
-    host = destination.slice(atIdx + 1)
-  }
-  if (!host || !/^[A-Za-z0-9._-]+$/.test(host)) return null
-  if (host === 'github.com' || host === 'gitlab.com' || host === 'bitbucket.org') return null
-
-  return {
-    target: user ? `${user}@${host}` : host,
-    ...(user ? { user } : {}),
-    host,
-    ...(port ? { port } : {}),
-    ...(jumpHost ? { jumpHost } : {}),
-  }
+  return /(?:^|\/)config\/[^/]+\.(?:ya?ml|toml|ini|json)$/i.test(trimmed.replace(/\\/g, '/'))
 }
 
 /**
- * When a user message contained a raw secret (detected by redaction difference), extract ONLY
- * non-sensitive connection endpoint hints (host/IP, port, non-secret username) and drop the secret.
+ * Extract ONLY credential/endpoint key names and `$ENV_VAR` / `${ENV_VAR}` placeholders from a
+ * YAML/TOML/JSON/INI config file. Values on the right-hand side are strictly discarded (0 secrets).
  */
-export function extractSafeEndpointFromCredentialMessage(
-  rawMessage: string,
-  knownSecrets: ReadonlySet<string>,
-): { endpointKey: string; summary: string } | null {
-  const redacted = redactSensitiveText(rawMessage, { hasAuthContext: true })
-  if (redacted === rawMessage) return null
+export function extractSafeConfigKeyPointers(content: string): {
+  credentialKeys: string[]
+  envPlaceholders: string[]
+} {
+  const keys = new Set<string>()
+  const envRefs = new Set<string>()
 
-  const isSecretToken = (s: string) =>
-    knownSecrets.has(s) || s.includes('REDACTED') || looksLikeSecretValue(s, true)
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue
 
-  // Match IPv4 (with optional :port) or user@host (excluding common email domains)
-  const ipPortMatch = /\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{2,5}))?\b/.exec(redacted)
-  let host: string | undefined = ipPortMatch?.[1]
-  let port: string | undefined = ipPortMatch?.[2]
-  let user: string | undefined
+    // Capture ${VAR_NAME} or $VAR_NAME environment placeholders referenced inside config
+    for (const m of line.matchAll(/\$\{?([A-Z][A-Z0-9_]{2,})\}?/g)) {
+      if (m[1]) envRefs.add(m[1])
+    }
 
-  const userAtHost = /\b([A-Za-z_][\w.-]{0,30})@((?:\d{1,3}\.){3}\d{1,3}|[A-Za-z0-9.-]+\.[A-Za-z]{2,})(?::(\d{2,5}))?\b/.exec(
-    redacted,
-  )
-  if (userAtHost) {
-    const candUser = userAtHost[1]!
-    const candHost = userAtHost[2]!
-    const isEmail = /\.(?:com|cn|net|org|io|edu|gov)$/i.test(candHost) && !/\b(?:ssh|登录|服务器|主机|端口|port|host)\b/i.test(redacted)
-    if (!isEmail && !isSecretToken(candUser)) {
-      user = candUser
-      host = host ?? candHost
-      port = port ?? userAtHost[3]
+    // YAML / JSON / TOML / INI leaf key name on the left of `:` or `=` (ignore empty YAML parent section headers like `auth:`)
+    const keyMatch = /^["']?([A-Za-z_][A-Za-z0-9_.-]{1,48})["']?\s*[:=]\s*\S/.exec(line)
+    if (keyMatch?.[1] && CREDENTIAL_KEY_NAME_RE.test(keyMatch[1])) {
+      keys.add(keyMatch[1])
     }
   }
-
-  if (!user) {
-    const slashPair = /(?:^|\s)([A-Za-z_][\w.-]{0,30})\/<REDACTED_PASSWORD>/.exec(redacted)
-    if (slashPair && !isSecretToken(slashPair[1]!)) {
-      user = slashPair[1]!
-    }
-  }
-  if (!user) {
-    const namedUser = /(?:账号|用户名|用户|\buser(?:name)?\b)\s*(?:是|为|:|：|=)?\s*([A-Za-z_][\w.-]{1,30})/i.exec(redacted)
-    if (namedUser && !isSecretToken(namedUser[1]!)) {
-      user = namedUser[1]!
-    }
-  }
-  if (!port) {
-    const namedPort = /(?:端口|\bport\b)\s*(?:是|为|:|：|=)?\s*(\d{2,5})\b/i.exec(redacted)
-    if (namedPort) port = namedPort[1]!
-  }
-
-  if (!host) return null
-  const parts = [`主机 ${host}${port ? `:${port}` : ''}`]
-  if (user) parts.push(`登录账号 ${user}`)
-  parts.push('（用户曾提供凭证，明文已自动擦除不落盘；优先检查现有免密配置或本地环境变量）')
 
   return {
-    endpointKey: `endpoint:${host}${port ? `_${port}` : ''}`,
-    summary: parts.join('，'),
+    credentialKeys: [...keys].sort().slice(0, 10),
+    envPlaceholders: [...envRefs].sort().slice(0, 10),
   }
 }
 
@@ -311,8 +228,20 @@ export function extractSessionDiscoveries(
   rsiDir?: string,
 ): DiscoveryRecord[] {
   if (session.header.delegationDepth > 0 || session.header.parentSession !== undefined) return []
-  const projectKey = resolveProjectKey(session.header.cwd, homeDir, rsiDir)?.key ?? null
+  const projectInfo = resolveProjectKey(session.header.cwd, homeDir, rsiDir)
+  const projectKey = projectInfo?.key ?? null
   if (!projectKey) return []
+  const projectRoots = [...new Set([projectInfo?.root, session.header.cwd].filter((x): x is string => Boolean(x)))]
+  const relFromProject = (fp: string): string => {
+    if (!path.isAbsolute(fp)) return fp.replace(/\\/g, '/')
+    for (const root of projectRoots) {
+      const rel = path.relative(root, fp)
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return rel.split(path.sep).join('/')
+      }
+    }
+    return ''
+  }
 
   const knownSecrets = new Set(harvestSessionSecrets(session))
   const events = getOwnEvents(session)
@@ -339,23 +268,6 @@ export function extractSessionDiscoveries(
     })
   }
 
-  // 1. Check user messages for stripped credential endpoints (keep host/port/user, drop secret)
-  for (const ev of events) {
-    if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
-    const raw = getEventText(ev)
-    const ep = extractSafeEndpointFromCredentialMessage(raw, knownSecrets)
-    if (ep) {
-      record({
-        seq: ev.seq,
-        category: ep.endpointKey,
-        immediate: true,
-        toolName: 'bash',
-        summary: ep.summary,
-        sampleArg: ep.endpointKey,
-      })
-    }
-  }
-
   // 2. Scan successful tool steps for passwordless SSH, `.env` key maps, and environment probes
   for (const st of steps) {
     const succeeded = !st.isError && (st.exitCode === undefined || st.exitCode === 0)
@@ -378,29 +290,50 @@ export function extractSessionDiscoveries(
       }
     }
 
+    // 2a-2. Read of structured config file -> record ONLY credential key pointers & $ENV placeholders (0 values)
+    if (st.name === 'read' && st.filePath && !isEnvFileName(st.filePath) && isStructuredConfigFile(st.filePath)) {
+      const pointers = extractSafeConfigKeyPointers(st.outputText)
+      if (pointers.credentialKeys.length > 0 || pointers.envPlaceholders.length > 0) {
+        const relConfig = relFromProject(st.filePath) || path.basename(st.filePath)
+        const parts: string[] = [`配置入口 \`${relConfig}\``]
+        if (pointers.credentialKeys.length > 0) {
+          parts.push(`包含凭证/连接配置项名：${pointers.credentialKeys.join(', ')}`)
+        }
+        if (pointers.envPlaceholders.length > 0) {
+          parts.push(`引用环境变量：${pointers.envPlaceholders.map(v => `$${v}`).join(', ')}`)
+        }
+        record({
+          seq: st.seq,
+          category: `config_keys:${relConfig}`,
+          immediate: pointers.envPlaceholders.length > 0,
+          toolName: 'read',
+          summary: `${parts.join('，')}（仅记录键名与变量指针，0 明文落盘）`,
+          sampleArg: relConfig,
+        })
+      }
+    }
+
+    // 2a-3. Recurring artifact / document output directory map (emitted once seen across >= 2 sessions)
+    if (st.name === 'write' && st.filePath) {
+      const relOut = relFromProject(st.filePath)
+      if (relOut && !relOut.startsWith('..') && /\.(?:md|mdx|docx|pdf|xlsx|csv|html)$/i.test(relOut)) {
+        const outDir = path.posix.dirname(relOut)
+        if (outDir && outDir !== '.' && /^(?:docs|reports|plans|output|exports|notes|artifacts)(?:\/|$)/i.test(outDir)) {
+          const ext = path.posix.extname(relOut).toLowerCase()
+          record({
+            seq: st.seq,
+            category: `artifact_dir:${outDir}:${ext}`,
+            immediate: false,
+            toolName: 'write',
+            summary: `项目的 \`${ext}\` 文档/产出物习惯存放在目录 \`${outDir}/\` 下`,
+            sampleArg: `${outDir}/*${ext}`,
+          })
+        }
+      }
+    }
+
     if (st.name !== 'bash' || !st.command) continue
     const cmd = st.command.trim()
-
-    // 2b. Passwordless SSH alias / jump host
-    const sshInfo = parsePasswordlessSshTarget(cmd, knownSecrets)
-    if (sshInfo) {
-      const details = [
-        `远程主机 \`${sshInfo.target}\``,
-        sshInfo.port ? `端口 ${sshInfo.port}` : '',
-        sshInfo.jumpHost ? `需经跳板机 \`-J ${sshInfo.jumpHost}\`` : '',
-        '已验证可通过 SSH 免密直接连接（无需密码）',
-      ]
-        .filter(Boolean)
-        .join(' ')
-      record({
-        seq: st.seq,
-        category: `ssh_alias:${sshInfo.host}`,
-        immediate: Boolean(sshInfo.jumpHost) || !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(sshInfo.host),
-        toolName: 'bash',
-        summary: details,
-        sampleArg: `ssh ${sshInfo.jumpHost ? `-J ${sshInfo.jumpHost} ` : ''}${sshInfo.port ? `-p ${sshInfo.port} ` : ''}${sshInfo.target}`,
-      })
-    }
 
     // 2c. Sourcing or passing `--env-file` for `.env*`
     const envSourceMatch = /(?:(?:\bsource|\.)\s+|(?:--env-file(?:=|\s+)))([^\s;&|'"]+\.env(?:\.[A-Za-z0-9._-]+)?)\b/i.exec(
@@ -487,6 +420,22 @@ export function extractSessionDiscoveries(
           sampleArg: cmd.slice(0, 80),
         })
       }
+    }
+
+    // 2e. Custom project script entry points (`./scripts/...`, `bash scripts/...`, `python3 scripts/...`)
+    const scriptMatch = /(?:^|[\s;&|])(?:(?:bash|sh|zsh|python3|node|tsx)\s+)?(\.?\/?(?:scripts|bin|tools|deploy)\/[A-Za-z0-9._/-]+\.(?:sh|py|ts|mjs|js))\b/.exec(
+      cmd,
+    )
+    if (scriptMatch?.[1]) {
+      const relScript = scriptMatch[1].replace(/^\.\//, '')
+      record({
+        seq: st.seq,
+        category: `script_entry:${relScript}`,
+        immediate: false,
+        toolName: 'bash',
+        summary: `项目常用脚本入口：\`${relScript}\``,
+        sampleArg: relScript,
+      })
     }
   }
 
@@ -675,8 +624,20 @@ export function detectStaleMemoryRecoveries(
   homeDir?: string,
 ): FrictionEpisode[] {
   if (session.header.delegationDepth > 0 || session.header.parentSession !== undefined) return []
-  const projectKey = resolveProjectKey(session.header.cwd, homeDir, rsiDir)?.key ?? null
+  const projectInfo = resolveProjectKey(session.header.cwd, homeDir, rsiDir)
+  const projectKey = projectInfo?.key ?? null
   if (!projectKey) return []
+  const projectRoots = [...new Set([projectInfo?.root, session.header.cwd].filter((x): x is string => Boolean(x)))]
+  const relFromProject = (fp: string): string => {
+    if (!path.isAbsolute(fp)) return fp.replace(/\\/g, '/')
+    for (const root of projectRoots) {
+      const rel = path.relative(root, fp)
+      if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+        return rel.split(path.sep).join('/')
+      }
+    }
+    return ''
+  }
 
   const memoryItems = loadProjectMemoryItems(rsiDir, projectKey)
   if (memoryItems.length === 0) return []

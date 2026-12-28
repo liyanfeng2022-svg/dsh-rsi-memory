@@ -28,10 +28,13 @@ import type { EpisodeCluster } from './cluster.ts'
 import { clusterFrictionEpisodes, topicKeyOfClusterKey } from './cluster.ts'
 import type { ExternalMemorySource } from './external-memory.ts'
 import type { LlmCallLogEntry, LlmClient, LlmTokenUsage } from './llm-client.ts'
-import { createHostLlmClient } from './llm-client.ts'
+import { createHostLlmClient, LlmUnavailableError } from './llm-client.ts'
 import { recordClusterProposal, shouldProposeCluster } from './proposal-index.ts'
 import type { ProposeClusterOptions, ProposeClusterResult } from './proposer.ts'
 import { proposeForCluster } from './proposer.ts'
+
+/** Rounds a cluster gets when the model runs but fails on it; an unreachable provider does not count. */
+export const MAX_CLUSTER_ATTEMPTS = 3
 
 export interface EvolutionQueueOptions extends ProposeClusterOptions {
   rsiDir?: string
@@ -82,6 +85,8 @@ export function createEvolutionQueue(
   const queuedClusters = new Map<string, EpisodeCluster>()
   const latestAt = new Map<string, number>()
   const processedClusterIds = new Set<string>()
+  const failures = new Map<string, number>()
+  const attempts = new Map<string, number>()
   let disposed = false
   let activeDrainPromise: Promise<ProposeClusterResult[]> | null = null
 
@@ -136,6 +141,9 @@ export function createEvolutionQueue(
   const sortQueue = (): EpisodeCluster[] => {
     const arr = [...queuedClusters.values()]
     arr.sort((a, b) => {
+      // Clusters that failed before go last, so one bad request cannot hold up the queue.
+      const failed = (failures.get(a.clusterId) ?? 0) - (failures.get(b.clusterId) ?? 0)
+      if (failed !== 0) return failed
       const sevA = a.severity === 'high' ? 2 : 1
       const sevB = b.severity === 'high' ? 2 : 1
       if (sevA !== sevB) return sevB - sevA
@@ -173,6 +181,7 @@ export function createEvolutionQueue(
 
   const runLoop = async (): Promise<ProposeClusterResult[]> => {
     const results: ProposeClusterResult[] = []
+    const retryNextRound: EpisodeCluster[] = []
 
     while (!disposed && queuedClusters.size > 0) {
       const sorted = sortQueue()
@@ -240,7 +249,19 @@ export function createEvolutionQueue(
         options.onWarn?.(
           `Background proposal failed for cluster "${nextCluster.clusterId}": ${String(err)}`,
         )
+        const id = nextCluster.clusterId
+        failures.set(id, (failures.get(id) ?? 0) + 1)
+        if (err instanceof LlmUnavailableError) {
+          retryNextRound.push(nextCluster)
+          break
+        }
+        attempts.set(id, (attempts.get(id) ?? 0) + 1)
+        if (attempts.get(id)! < MAX_CLUSTER_ATTEMPTS) retryNextRound.push(nextCluster)
       }
+    }
+    for (const c of retryNextRound) {
+      processedClusterIds.delete(c.clusterId)
+      queuedClusters.set(c.clusterId, c)
     }
 
     return results

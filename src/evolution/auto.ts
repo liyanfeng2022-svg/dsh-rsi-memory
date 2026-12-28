@@ -17,7 +17,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { handleApproveCommand, handleRejectCommand, listPendingPatches } from '../commands/approve.ts'
+import { dropPendingPatch, handleApproveCommand, handleRejectCommand, listPendingPatches, reviewedClusterIds } from '../commands/approve.ts'
 import { buildEpisodesFromSession } from '../extractor/episode-builder.ts'
 import type { LiveSessionLike } from '../extractor/index.ts'
 import { liveSessionToParsed } from '../extractor/index.ts'
@@ -41,54 +41,57 @@ import { listSessionLogFiles, loadAllV4Sessions, readSessionV4File } from '../se
 import type { FrictionEpisode, PendingPatchRecord } from '../types.ts'
 import { readAdoptions } from './adoption.ts'
 import type { RsiBudgetConfig } from './budget.ts'
-import { checkBudgetAllowance, recordTokenConsumption } from './budget.ts'
+import { checkBudgetAllowance, checkExtractAllowance, recordTokenConsumption } from './budget.ts'
+import { evidenceFor } from './evidence.ts'
+import { addCandidate, habitId } from './habit-candidates.ts'
+import type { ExtractKind } from './extract-state.ts'
+import { extractFromSession, extractionEnabledAt, markForExtraction, pendingExtractions } from './session-extract.ts'
 import type { ExternalMemorySource } from './external-memory.ts'
 import { readExternalMemory, summarizeExternalUsage } from './external-memory.ts'
 import type { LlmClient } from './llm-client.ts'
 import { createHostLlmClient } from './llm-client.ts'
 import { resolvePatchTargetFilePath } from './probe-l0.ts'
-import { clusterFrictionEpisodes } from './cluster.ts'
-import { compactMemoryFile, deduplicateCrossScopeMemory, memoryFiles, needsCompaction } from './compact.ts'
-import { checkFileBudgetForPatch } from './gate.ts'
-import { runImprovementRound } from './improve.ts'
+import {
+  compactMemoryFile,
+  deduplicateCrossScopeMemory,
+  memoryFiles,
+  needsCompaction,
+  offloadProceduralEntriesToSkills,
+} from './compact.ts'
+import { checkFileBudgetForPatch, replaceOverturnedEntry } from './gate.ts'
 import { createEvolutionQueue } from './queue.ts'
 import { readSessionSummaries, SESSION_SUMMARY_VERSION, summarizeSession, writeSessionSummary } from './session-ledger.ts'
+import { learnLogins, nameLogins } from './machine-access.ts'
 import type { ReviewOutput } from './reviewer.ts'
-import { readReviewLog, summarizeReviewLessons } from './review-log.ts'
+import { ONE_OFF, readReviewLog, reviewLessons } from './review-log.ts'
 import { reviewPatch } from './reviewer.ts'
 import { processOwnerId, releaseLeadership, tryAcquireLeadership } from './leader.ts'
+import { refreshPortableMemoryExport } from './portable-export.ts'
+import { extractProcedures } from './procedure-extract.ts'
+import { learnFromUse } from './procedures.ts'
+import { pruneLowRoiSkills } from './roi.ts'
+import { runSelfCheck } from './self-check.ts'
+import { syncRsiRepository } from './sync.ts'
 import { applyTrialDecisions, evaluateTrials } from './trial.ts'
 
 const GUARD_TARGETS = new Set(['reflex_guards.json', '4_reflex_guards.json'])
 const HOUR_MS = 60 * 60 * 1000
-const IMPROVE_INTERVAL_MS = 7 * 24 * HOUR_MS
-/** New review outcomes needed before another proposer-improvement round is worth its cost. */
-const IMPROVE_MIN_NEW_REVIEWS = 10
-const IMPROVE_CLUSTERS = 4
 
-interface ImproveState {
-  lastRunAt?: string
-  reviewCountAtLastRun?: number
-}
-
-function improveStatePath(rsiDir: string): string {
-  return path.join(rsiDir, 'state', 'improve.json')
-}
-
-/** Whether a weekly self-improvement round is due: enough time and enough new review outcomes. */
-export function isImprovementDue(rsiDir: string, now: Date): boolean {
-  let state: ImproveState = {}
-  try {
-    state = JSON.parse(fs.readFileSync(improveStatePath(rsiDir), 'utf8'))
-  } catch {
-    // never run
-  }
-  const reviews = readReviewLog(rsiDir).length
-  const sinceLast = state.lastRunAt ? now.getTime() - Date.parse(state.lastRunAt) : Infinity
-  return sinceLast >= IMPROVE_INTERVAL_MS && reviews - (state.reviewCountAtLastRun ?? 0) >= IMPROVE_MIN_NEW_REVIEWS
+export interface SessionExtractConfig {
+  /** Read finished sessions with the model to learn habits (default true). */
+  enabled?: boolean
+  /** Daily token cap for this reading, separate from `budget.dailyTokens` (default 500k). */
+  dailyTokens?: number
 }
 
 export interface AutoEvolutionOptions {
+  extract?: SessionExtractConfig
+  /** Correct remembered habits that disagree with the user's own past words (default on). */
+  selfCheck?: { enabled?: boolean }
+  /** Remember on this machine how to log in to the user's servers, never a password (default on). */
+  machineAccess?: { enabled?: boolean }
+  /** Keep ways of doing recurring tasks that worked, as skills (default off; reads within `extract.dailyTokens`). */
+  procedures?: { enabled?: boolean }
   rsiDir: string
   budget?: RsiBudgetConfig
   sessionsRoot?: string
@@ -226,6 +229,25 @@ export function createExternalMemoryCache(
   }
 }
 
+/** Asked once it is a one-off; kept, so that asking again in another session counts as the second time. */
+function keepAsCandidate(rsiDir: string, { patch, projectKey }: PendingPatchRecord, now: Date): void {
+  const sessionId = patch.evidenceEpisodeIds.at(-1)?.match(/^(.+)#habit$/)?.[1]
+  if (!sessionId || patch.op === 'remove_entry') return
+  addCandidate(rsiDir, { id: habitId('cand', projectKey, patch.content), projectKey, patch, sessionId, createdAt: now.toISOString() })
+}
+
+/**
+ * Whether this only makes a habit stricter because the user mentioned it again. Such rewrites added
+ * demands the user never made; what they newly say reaches the habit through its own quotes.
+ */
+function onlyRepeats(rsiDir: string, record: PendingPatchRecord): boolean {
+  const { patch } = record
+  return (
+    patch.op === 'replace_entry' && !patch.quotes?.length && reviewedClusterIds(record).every(id => id.includes('-user_repeat-')) &&
+    !!patch.replacesEntry && evidenceFor(rsiDir, patch.replacesEntry) !== null
+  )
+}
+
 /**
  * Decide one pending patch automatically: guards and patches conflicting with external memory
  * (AGENTS.md / MCP) wait for the human; otherwise the model reviewer approves (as proposed or
@@ -238,11 +260,16 @@ export async function gatePendingPatch(
   llm: LlmClient,
   now: () => Date = () => new Date(),
   externalMemory: ExternalMemorySource[] = [],
-): Promise<{ action: 'human' | 'approved' | 'rejected' | 'deferred'; review?: ReviewOutput }> {
+): Promise<{ action: 'human' | 'approved' | 'rejected' | 'deferred' | 'dropped'; review?: ReviewOutput }> {
   const mark = (data: Record<string, unknown>) => {
     const file = gateMarkerPath(rsiDir, record.id)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, `${JSON.stringify({ patchCreatedAt: record.createdAt, ...data }, null, 2)}\n`, 'utf8')
+  }
+  if (onlyRepeats(rsiDir, record)) {
+    // Not a rejection: as a lesson it would count against the habit itself.
+    dropPendingPatch(rsiDir, record.id, now())
+    return { action: 'dropped' }
   }
   if (GUARD_TARGETS.has(record.patch.target)) {
     mark({ action: 'human', at: now().toISOString() })
@@ -257,19 +284,30 @@ export async function gatePendingPatch(
     mark({ action: 'human', at: now().toISOString(), reason: '单条长度超出上限' })
     return { action: 'human' }
   }
-  const budgetCheck = checkFileBudgetForPatch(rsiDir, record)
+  let budgetCheck = checkFileBudgetForPatch(rsiDir, record)
   if (budgetCheck.exceeds) {
-    mark({
-      action: 'human',
-      at: now().toISOString(),
-      reason: '文件将超出上限',
-      projectedTokens: budgetCheck.projectedTokens,
-      budget: budgetCheck.budget,
-    })
-    if (budgetCheck.ref && fs.existsSync(budgetCheck.ref.file)) {
-      await compactMemoryFile(rsiDir, budgetCheck.ref, llm, { now: now() }).catch(() => {})
+    // Zero-intervention recovery: deduplicate cross-scope redundancies, offload oversized procedural
+    // bullets to cold-tier skills, and run LLM compaction immediately, then re-check budget before giving up.
+    await deduplicateCrossScopeMemory(rsiDir).catch(() => 0)
+    const targetRef = budgetCheck.ref
+    if (targetRef && fs.existsSync(targetRef.file)) {
+      await offloadProceduralEntriesToSkills(rsiDir, targetRef, { now: now() }).catch(() => null)
+      budgetCheck = checkFileBudgetForPatch(rsiDir, record)
+      if (budgetCheck.exceeds) {
+        await compactMemoryFile(rsiDir, targetRef, llm, { now: now(), ignoreCooldown: true }).catch(() => {})
+        budgetCheck = checkFileBudgetForPatch(rsiDir, record)
+      }
     }
-    return { action: 'human' }
+    if (budgetCheck.exceeds) {
+      mark({
+        action: 'human',
+        at: now().toISOString(),
+        reason: '文件将超出上限',
+        projectedTokens: budgetCheck.projectedTokens,
+        budget: budgetCheck.budget,
+      })
+      return { action: 'human' }
+    }
   }
   const target = resolvePatchTargetFilePath(rsiDir, record.patch, record.projectKey)
   const targetMemory = target && fs.existsSync(target) ? fs.readFileSync(target, 'utf8') : ''
@@ -294,23 +332,29 @@ export async function gatePendingPatch(
       target: record.patch.target,
       projectKey: record.projectKey,
       content: record.patch.content,
+      op: record.patch.op,
+      replacesEntry: record.patch.replacesEntry,
       rationale: record.patch.rationale,
       existingMemory,
       externalMemory,
-      lessons: summarizeReviewLessons(readReviewLog(rsiDir), 12),
+      lessons: reviewLessons(readReviewLog(rsiDir), 12),
     },
     llm,
   )
+  const accepted = review.decision === 'approve' || (review.decision === 'edit' && review.revisedContent)
+  const instead = accepted ? await replaceOverturnedEntry(rsiDir, record, review, targetMemory, llm, now()) : undefined
   mark({ at: now().toISOString(), review, externalMemory: summarizeExternalUsage(externalMemory) })
 
-  if (review.decision === 'approve' || (review.decision === 'edit' && review.revisedContent)) {
-    const input = review.decision === 'edit' ? `${record.id} --edit ${review.revisedContent}` : record.id
+  if (accepted) {
+    const text = instead ?? (review.decision === 'edit' ? review.revisedContent : undefined)
+    const input = text ? `${record.id} --edit ${text}` : record.id
     const res = await handleApproveCommand(input, { rsiDir, reviewedBy: 'gate', now })
     return { action: res.kind === 'success' ? 'approved' : 'deferred', review }
   }
   if (review.decision === 'reject') {
     const reason = [review.reasons.join('、'), review.comment].filter(Boolean).join('：') || '审核模型驳回'
     await handleRejectCommand(`${record.id} ${reason}`, { rsiDir, reviewedBy: 'gate', now })
+    if (review.reasons.includes(ONE_OFF)) keepAsCandidate(rsiDir, record, now())
     return { action: 'rejected', review }
   }
   return { action: 'deferred', review }
@@ -358,6 +402,9 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
   const isLeader = () => tryAcquireLeadership(rsiDir, owner, now()).catch(() => false)
   const timers: Array<ReturnType<typeof setTimeout>> = []
   let disposed = false
+  const extractEnabled = options.extract?.enabled !== false
+  /** Live sessions waiting to be read; after a restart they are found again by their log. */
+  const liveSessions = new Map<string, ParsedSessionV4>()
   let cycle: Promise<void> | null = null
 
   gateNew = async () => {
@@ -405,12 +452,83 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
     }
   }
 
+  const loadForExtraction = (id: string): ParsedSessionV4 | null => {
+    const live = liveSessions.get(id)
+    if (live) return live
+    const log = listSessionLogFiles(options.sessionsRoot).find(f => path.basename(path.dirname(f.filePath)) === id)
+    try {
+      return log ? readSessionV4File(log.filePath) : null
+    } catch {
+      return null
+    }
+  }
+
+  const accessEnabled = options.machineAccess?.enabled !== false
+  const rememberLogins = (session: ParsedSessionV4) => {
+    if (!accessEnabled) return
+    try {
+      learnLogins(rsiDir, session)
+    } catch (err) {
+      warn(`reading logins of ${session.header.id} failed: ${String(err)}`)
+    }
+  }
+
+  // Off unless asked for: in our tests they did not reliably save tokens, and outdated ones cost some.
+  const proceduresEnabled = extractEnabled && options.procedures?.enabled === true
+  const correct = options.selfCheck?.enabled !== false
+  const learnUse = (session: ParsedSessionV4) => {
+    if (!proceduresEnabled) return
+    try {
+      learnFromUse(rsiDir, session, options.homeDir)
+    } catch (err) {
+      warn(`checking the procedures used in ${session.header.id} failed: ${String(err)}`)
+    }
+  }
+  const markForReading = (id: string) => {
+    markForExtraction(rsiDir, id, now())
+    if (proceduresEnabled) markForExtraction(rsiDir, id, now(), 'procedure')
+  }
+
+  const extractPending = async () => {
+    if (!extractEnabled) return
+    const allowed = () => !disposed && checkExtractAllowance(rsiDir, options.extract?.dailyTokens, now())
+    const home = options.homeDir !== undefined ? { homeDir: options.homeDir } : {}
+    const done = new Map<string, ParsedSessionV4>()
+    /** Calls `read` for each waiting session; false once the model cannot be reached or may not be asked. */
+    const each = async (kind: ExtractKind, read: (session: ParsedSessionV4, id: string) => Promise<{ status: string; error?: string }>): Promise<boolean> => {
+      for (const id of pendingExtractions(rsiDir, kind)) {
+        // A long backlog renews the lease as it goes.
+        if (!allowed() || !(await isLeader())) return false
+        const session = loadForExtraction(id)
+        if (!session) continue
+        const res = await read(session, id)
+        if (res.status === 'failed' || res.status === 'unavailable') warn(`${kind === 'session' ? 'habit' : 'procedure'} extraction ${res.status} for ${id}: ${res.error}`)
+        if (res.status === 'unavailable') return false
+        done.set(id, session)
+      }
+      return true
+    }
+    // Habits first: they matter most when the allowance runs out.
+    const reached = await each('session', async (session, id) => {
+      if (accessEnabled) await nameLogins(rsiDir, session, llm).catch(err => warn(`naming the machines of ${id} failed: ${String(err)}`))
+      return extractFromSession(rsiDir, session, llm, { now, allowed, ...home })
+    })
+    if (reached && proceduresEnabled) await each('procedure', session => extractProcedures(rsiDir, session, llm, { now, allowed, correct, ...home }))
+    const waiting = new Set([...pendingExtractions(rsiDir), ...(proceduresEnabled ? pendingExtractions(rsiDir, 'procedure') : [])])
+    // One that went on meanwhile is another object, still to be read.
+    for (const [id, session] of done) if (!waiting.has(id) && liveSessions.get(id) === session) liveSessions.delete(id)
+  }
+
   const evaluate = async () => {
     try {
       const sessions = readSessionSummaries(rsiDir)
       const decisions = evaluateTrials(rsiDir, sessions, now())
       const changed = await applyTrialDecisions(rsiDir, decisions, now())
       if (changed > 0) warn(`trial evaluation rolled back ${changed} memory entr${changed === 1 ? 'y' : 'ies'}`)
+      const pruned = await pruneLowRoiSkills(rsiDir, sessions, { now: now() })
+      if (pruned.archivedSkills.length > 0) {
+        warn(`archived ${pruned.archivedSkills.length} unused RSI skill(s): ${pruned.archivedSkills.join(', ')}`)
+      }
     } catch (err) {
       warn(`trial evaluation failed: ${String(err)}`)
     }
@@ -419,26 +537,12 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
   /** Keep memory files under their caps so they never stop accepting new entries. */
   const compactFull = () => compactFullMemory(rsiDir, llm, budget, warn, now, () => disposed)
 
-  const maybeImprove = async () => {
-    if (!isImprovementDue(rsiDir, now()) || !checkBudgetAllowance(rsiDir, undefined, budget, now()).allowed) return
-    const sessions = loadAllV4Sessions(options.sessionsRoot)
-    const episodes = sessions.flatMap(s => buildEpisodesFromSession(s, { deduplicateInherited: true, mergeSameStepParallel: true }))
-    const clusters = clusterFrictionEpisodes(episodes).slice(0, IMPROVE_CLUSTERS)
-    if (clusters.length === 0) return
-    const round = await runImprovementRound({
-      rsiDir,
-      clusters,
-      llm,
-      sessionEventsById: new Map(sessions.map(s => [s.header.id, s.events])),
-      adopt: true,
-    })
-    const file = improveStatePath(rsiDir)
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(
-      file,
-      `${JSON.stringify({ lastRunAt: now().toISOString(), reviewCountAtLastRun: readReviewLog(rsiDir).length, adopted: round?.adopted ?? false }, null, 2)}\n`,
-      'utf8',
-    )
+  /** After every rewrite of this cycle, so what the next session loads has been checked. */
+  const correctOwnMemory = async () => {
+    if (options.selfCheck?.enabled === false) return
+    const res = await runSelfCheck(rsiDir, llm, { now, allowed: () => !disposed && checkBudgetAllowance(rsiDir, undefined, budget, now()).allowed })
+    if (res.error) warn(`self-check stopped: ${res.error}`)
+    if (res.corrected + res.moved + res.disabled > 0) warn(`self-check: ${res.corrected} corrected, ${res.moved} moved, ${res.disabled} disabled`)
   }
 
   const runCycle = (): Promise<void> => {
@@ -446,6 +550,13 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
       cycle = (async () => {
         try {
           if (!(await isLeader())) return
+          // Pull remote personal memory updates first if `~/.dsh/rsi` has a configured git origin.
+          await syncRsiRepository(rsiDir).catch(err => warn(`rsi git pull failed: ${String(err)}`))
+          // Proactively deduplicate and compact near-full files BEFORE proposing so L0 budget checks
+          // in proposeForCluster never reject valid new episodes due to an uncompacted hot file.
+          await deduplicateCrossScopeMemory(rsiDir).catch(err => warn(`cross-scope dedupe failed: ${String(err)}`))
+          await compactFull()
+          await extractPending()
           // Leftovers first (e.g. from a budget pause), then propose; each new patch is gated as
           // soon as it is proposed.
           await gateNew()
@@ -454,10 +565,19 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
           if (historyQueued && queue.getPendingClusterCount() === 0) {
             writeScanState(rsiDir, { completed: true, completedAt: now().toISOString() })
             historyQueued = false
+          } else if (queue.getPendingClusterCount() > 0 && readScanState(rsiDir).completed) {
+            // The queue lives in memory: a restart now would lose what is waiting, so rescan then.
+            writeScanState(rsiDir, {})
+            historyQueued = true
           }
           await compactFull()
           await deduplicateCrossScopeMemory(rsiDir).catch(err => warn(`cross-scope dedupe failed: ${String(err)}`))
-          await maybeImprove()
+          await correctOwnMemory()
+          await refreshPortableMemoryExport(rsiDir, {
+            ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+            now: now(),
+          }).catch(err => warn(`portable memory export failed: ${String(err)}`))
+          await syncRsiRepository(rsiDir).catch(err => warn(`rsi git push failed: ${String(err)}`))
         } catch (err) {
           warn(`evolution cycle failed: ${String(err)}`)
         }
@@ -487,13 +607,17 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
     // Chronological, so a statement counts as a repeat only of what was said before it.
     parsed.sort((a, b) => a.session.header.createdAt - b.session.header.createdAt)
     const episodes: FrictionEpisode[] = []
+    const readSince = extractEnabled ? extractionEnabledAt(rsiDir, now()) : Infinity
     for (const { session, file } of parsed) {
       if (disposed) return 0
+      rememberLogins(session)
+      learnUse(session)
       const friction = buildEpisodesFromSession(session, { deduplicateInherited: true, mergeSameStepParallel: true })
       const statements = statementEpisodesFor(rsiDir, session)
       const passive = passiveDiscoveryEpisodesFor(rsiDir, session, options.homeDir)
       const summary = summarizeSession(session, [...friction, ...statements, ...passive], file)
       writeSessionSummary(rsiDir, summary)
+      if (summary.interactive && file.mtimeMs >= readSince) markForReading(session.header.id)
       remember({ ...summary, cwd: session.header.cwd })
       episodes.push(...friction, ...statements, ...passive)
     }
@@ -555,17 +679,26 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
   function handleExtracted(session: LiveSessionLike, frictionEpisodes: readonly FrictionEpisode[]): void {
     try {
       const parsed = liveSessionToParsed(session)
+      rememberLogins(parsed)
+      learnUse(parsed)
       const statementEpisodes = statementEpisodesFor(rsiDir, parsed)
       const passiveEpisodes = passiveDiscoveryEpisodesFor(rsiDir, parsed, options.homeDir)
       const summary = summarizeSession(parsed, [...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
       writeSessionSummary(rsiDir, summary)
+      if (extractEnabled && summary.interactive) {
+        liveSessions.set(parsed.header.id, parsed)
+        markForReading(parsed.header.id)
+      }
       remember({ ...summary, cwd: parsed.header.cwd })
       queue.enqueueEpisodes([...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
     } catch (err) {
       warn(`statement extraction failed: ${String(err)}`)
       queue.enqueueEpisodes(frictionEpisodes)
     }
-    void runCycle()
+    // A session that arrives while a cycle is running may have missed its extraction step.
+    void runCycle().then(() => {
+      if (!disposed && liveSessions.has(session.header.id)) return runCycle()
+    })
   }
 }
 
@@ -580,6 +713,8 @@ export async function compactFullMemory(
 ): Promise<void> {
   for (const ref of memoryFiles(rsiDir)) {
     if (isDisposed() || !needsCompaction(ref)) continue
+    await offloadProceduralEntriesToSkills(rsiDir, ref, { now: now() }).catch(() => null)
+    if (!needsCompaction(ref)) continue
     if (budget && !checkBudgetAllowance(rsiDir, undefined, budget, now()).allowed) return
     const res = await compactMemoryFile(rsiDir, ref, llm, { now: now() }).catch(err => ({ compacted: false, before: 0, reason: String(err) }))
     if (!res.compacted) warn(`compaction of ${ref.label} skipped: ${res.reason}`)

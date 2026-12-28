@@ -19,7 +19,7 @@ A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds
 - [How it differs from other memory plugins](#how-it-differs-from-other-memory-plugins)
 - [Installation](#installation)
 - [What happens after you install it](#what-happens-after-you-install-it)
-- [RSI: how recursive self-improvement works](#rsi-how-recursive-self-improvement-works)
+- [How memory improves itself](#how-memory-improves-itself)
 - [Where memory lives and how it takes effect](#where-memory-lives-and-how-it-takes-effect)
 - [How to tell whether it helps](#how-to-tell-whether-it-helps)
 - [Commands](#commands)
@@ -34,12 +34,12 @@ A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds
 
 | Aspect | Typical memory plugins (MCP Memory / vector summaries / in-session memory) | `dsh-rsi-memory` |
 |---|---|---|
-| **Where memory comes from** | The model decides what to remember during the conversation | Real friction is extracted from session logs at **zero token cost**: rules you repeated, your corrections, avoidable tool errors |
+| **Where memory comes from** | The model decides what to remember during the conversation | Zero in-session cost: friction and verified server logins are extracted from logs at **zero token cost**, and lasting habits are distilled after idle sessions within a daily budget (every habit must match your verbatim quote) |
 | **What memory is** | A piece of text or a knowledge graph that the model is trusted to follow | **Several forms**: declarative memory, tool pitfall guidance (`2_tool_guidance.json`), skills (`skills/`), tool guards (`tools.guard`) and log-only shadow guards |
 | **Checks before writing** | Usually none | Static validation → deduplication and merging → a reviewer model checks each change (true, durable, right scope, helpful); high-risk changes go to you |
 | **Checks after writing** | Once written, it stays | **Trial period**: recurrence of the targeted problem is tracked after adoption; a change that makes things worse is reverted automatically and recorded as a lesson |
 | **Growth control** | Often no limit | Per-file token caps and a 150-token cap per entry; files above 80% of their cap are compacted; stale entries are flagged for review |
-| **Does it improve itself** | No | **Recursion**: every week, review lessons are used to improve the instructions of the proposer itself, which are A/B-tested before adoption |
+| **Does it improve itself** | No | **Self-correction**: checks habits against your own past words and server logins against connection outcomes (plus procedures against later runs when enabled); wrong entries are corrected or disabled, and one command undoes it |
 | **Scopes** | One global store that leaks between projects | Three isolated scopes: personal preferences / general guardrails / per-project; worktrees of one repository share project memory, and memory survives `git init` |
 | **Relation to existing rules** | Often duplicates or contradicts `AGENTS.md` | Reads `AGENTS.md` and MCP memory as reference only: rules already written there are not proposed again, and contradictions go to you |
 
@@ -78,18 +78,20 @@ To update a source install, run `git pull && npm run build`, then restart `dsh`.
 | About 60 seconds after start | **Scans past sessions** in `~/.dsh/sessions/`, extracts friction and queues it. The first scan covers all history and, within the daily budget, may take several days |
 | When a session has been idle for 10 minutes or ends | Extracts that session's friction and queues it |
 | Every 6 hours, and when new friction arrives | Runs an **evolution cycle**: propose → review → apply → evaluate trials → compact if needed |
-| Once a week (when there are at least 10 new review outcomes) | **Improves the proposer itself** (step 9 below) |
+| At the end of every evolution cycle | **Self-correction**: checks remembered habits against your own past words (step 9 below) |
 
 You do not need to do anything. Decisions that are yours to make, such as patches waiting for confirmation, are mentioned once in a session and listed in `/rsi-memory`.
 
 ---
 
-## RSI: how recursive self-improvement works
+## How memory improves itself
 
-RSI (Recursive Self-Improvement) here means two nested loops:
+Two loops work together:
 
 - **Loop 1, improving memory**: find a problem in sessions → write it as memory → watch the effect → keep what helps, revert what hurts.
-- **Loop 2, improving how memory is written**: use the review lessons from loop 1 to improve the proposer that writes memory, so the next round writes better memory.
+- **Loop 2, correcting memory's own mistakes**: an entry can go wrong when it is extracted, merged or compacted. The plugin keeps your own words behind every habit and checks the habit against them whenever it is new or has changed, so you do not have to notice and point out the mistake.
+
+**What "RSI" in the name means.** What improves is the content of memory: it is learned from your sessions and corrected against evidence that does not come from the model, such as your own words or whether a connection worked. The way the plugin extracts and checks memory is fixed; it does not improve its own learning method in the background. So this is self-evolving memory, a step towards recursive self-improvement (RSI), not RSI in the strict sense.
 
 ```mermaid
 flowchart LR
@@ -106,7 +108,8 @@ flowchart LR
     T -->|worse| R[Reverted automatically] --> L
     T -->|effective or no change| K[Kept]
     K --> M[Capacity control<br/>compaction and stale review]
-    L -->|weekly| I[Improve the proposer<br/>A/B test] --> P
+    L --> P
+    K --> Q[Self-correction<br/>against your own words] -->|corrected or disabled| A
 ```
 
 ### Step 1: zero-token friction extraction
@@ -123,10 +126,40 @@ The plugin parses dsh session logs directly, without calling a model. It extract
 | `edit_no_match` / `edit_multi_match` | `old_string` not found, or matching several places | `old_string was not found` |
 | `repeat_tool_reminder` | Repeating an identical tool call | Issuing a command with exactly the same arguments again |
 | `command_retry_chain` | The same command failing and being retried | The same install command failing repeatedly |
-| `env_access_discovery` | Zero-prompt safe access map & repeated environment discovery (0 secrets stored) | Passwordless SSH aliases/jump hosts, `.env` variable names (values discarded), or custom toolchain/SQLite probes repeated across sessions |
+| `env_access_discovery` | Zero-prompt safe access map & repeated environment discovery (0 secrets stored) | `.env` variable names (values discarded), or custom toolchain/SQLite probes repeated across sessions |
 | `stale_memory_recovery` | An active memory entry's path/port/identifier failed and recovered in-session | A remembered port or binary path failed and a new one succeeded → updates the stale entry via `replace_entry` |
 
 Each signal keeps its evidence: your words, the related tool call and its (redacted) arguments, and which session and project it came from. Repeated calls to polling tools (such as `wait_agent`, or MCP `check_run` / `get_status` tools) are normal and are not counted as friction.
+
+#### Habits extracted by the model after a session
+
+Rules only recognize fixed wording and miss requests phrased differently. So once a session goes idle, the model also reads a **redacted, condensed** copy of it and looks for habits you want kept:
+
+- Every habit must quote your own words, and the program checks the quote. No match, no memory. What the agent said does not count.
+- Habits you stated outright go through the review in step 5 and then take effect automatically. Inferred ones stay candidates until another session shows them again. Candidates never enter a prompt; `/rsi-review` lists them.
+- When you have to repeat something already in memory, that is logged as evidence that the entry is not working.
+- Only sessions with new content since the feature was turned on are read; old sessions are not backfilled. Long sessions are read in parts and resume where they stopped.
+
+#### How to log in to your servers
+
+After an `ssh`, `scp` or `sftp` connection has worked, the plugin remembers how it was made: address, port, account, key file and jump host. The next session can then use it without asking you again.
+
+- **The evidence is the connection.** Only a login that worked is remembered. When it stops working and another one works, the new one takes its place. While nothing else is known, it is marked as failed with the reason.
+- **What you call a machine** ("the test server") is found by the model and must be your own words. Everything else is read from the commands without a model call.
+- **No passwords.** If you still log in with a password, the assistant is told to suggest the `ssh-copy-id` command that sets up a key, which you run in your own terminal. If `sudo` needs a password, you type it yourself.
+- **It stays on this machine**, in `state/machine-access.json`, and is never synced or exported. `/rsi-memory` lists it, `/rsi-forget` deletes an entry, and `machineAccess.enabled: false` turns it off.
+
+#### How to get a recurring task done (off by default)
+
+In our tests this did not reliably save tokens, and right after a project changed, an outdated procedure cost some extra. So it is off; `procedures.enabled: true` turns it on.
+
+Packaging, deploying or running a certain test suite often takes a few tries the first time. Once a session is idle, the model looks for such tasks in its execution log, and the plugin saves the steps that worked, how to check the result, and what was tried and failed as a dsh skill (`skills/rsi-how-<name>/`). The next time, the agent can follow it.
+
+- **The log decides, not the model.** Every step must be a command that really ran in that session without an error, and at the end a check must have passed or you must have said the result is right. Anything else is not saved.
+- **Only a one-line title is always loaded**; the text is read when it is needed. A project keeps at most 20; beyond that, the one unused for longest is archived.
+- **It follows the project.** A procedure that fails when followed is marked; if it fails again in another session it is no longer offered; a way that works afterwards takes its place. The same happens when the agent saw that a step was out of date and got there with another command or one more step. Otherwise it is only replaced by a way with fewer calls and no fewer checks.
+- **You can stop one, but your words never rewrite its steps.** Say that you no longer want it used and it is retired.
+- Steps that contain a password or key are not saved, nor are tasks that only look something up. A step on a server says what to do there; address, port and key come from the logins remembered on this machine. `/rsi-memory` lists procedures and `/rsi-forget` deletes one.
 
 ### Step 2: clustering and the queue
 
@@ -146,7 +179,7 @@ The proposer (one model call) receives:
 - the current content of the target memory file;
 - what you already wrote in `AGENTS.md` and MCP memory (read-only reference);
 - past review lessons (which patches were rejected, and why);
-- the proposer's addendum, which step 9 keeps improving.
+- the proposer's addendum, if you have one (see the end of step 9).
 
 It outputs a patch with a scope, a target file and an operation:
 
@@ -227,26 +260,27 @@ Memory is injected into every relevant session; the longer it gets, the more con
 | each `SKILL.md` | 2000 tokens |
 | a single entry | 150 tokens |
 
-- **Automatic compaction**: when a file passes 80% of its cap, one model call merges entries that say similar things and drops entries that were superseded. The result must account for every original entry (which entry it was merged into, or why it was dropped); no rule may be lost. Getting under 60% of the cap is preferred; otherwise the result is accepted if it stays under the cap and is at least 10% shorter. When a file has few but long entries, each entry is tightened on its own instead of being merged. Entries still on trial are kept verbatim so that a revert still works.
+- **Automatic compaction & hot-to-cold skill offloading**: when a file passes 80% of its cap (or when a newly approved patch would push it over budget), heavy multi-step procedural entries are offloaded into cold-tier on-demand `skills/rsi-offload-*/SKILL.md` skills first, and remaining settled entries are merged or tightened in one model call. Cross-scope deduplication removes redundant copies of global rules from project files while preserving intentional project overrides (`[本项目特例]`). Unused auto-generated skills with 0 invocations over 50+ subsequent sessions are automatically archived to `archive/skills/`.
 - **No retry loops**: after a failed compaction, the file is not retried until its content changes, at most once every 24 hours per file; after 3 failures in a row it stops and `/rsi-memory` asks you to handle the file.
 - **Stale-entry review**: entries recorded with a date and an expiry condition that are more than 30 days old, conditional entries ("until …") older than 14 days, entries of projects unused for 90 days, and entries whose recurrence got worse are listed as "may be stale". You decide whether to keep or remove them; the plugin never deletes them on its own.
 
-### Step 9: recursion, improving the proposer itself
+### Step 9: self-correction, fixing memory's own mistakes
 
-This is the second loop of RSI. The proposer's system instructions have two parts: a fixed part, and an editable addendum (`~/.dsh/rsi/proposer-addendum.md`).
+This is the second loop. When the plugin remembers a habit, it also keeps the words you said it in, in the memory repository (`evidence.jsonl`). At the end of every evolution cycle it checks habits that are new or have changed against those words. Entries you typed or approved yourself are left alone:
 
-Once a week, when at least 10 new review outcomes have accumulated since the last round:
+1. **Check**: does the entry contradict what you said, miss or add a demand, or did you change your mind later?
+2. **Act**: an entry that can be fixed is corrected to match your words; one that never held is disabled; one that was about a single project is moved to that project.
+3. **Undo**: every change is listed in `/rsi-memory` with the words it is based on. After `/rsi-restore <id>` the entry is not changed automatically again.
 
-1. **Draft**: an improver model reads the review lessons (which patches were rejected and why, which were reverted) and drafts a new addendum.
-2. **A/B test**: the current and the new addendum each propose patches for the same 4 problem groups, working on throwaway copies of memory so real memory is untouched.
-3. **Score**: the reviewer model scores every patch from both sides.
-4. **Choose**: the new addendum is adopted only if it produces **more usable patches without more rejections**. Adoption is a git commit, so it can be traced and reverted.
+Only habits are checked this way. Whether a technical fact or a procedure is right cannot be judged from what the user said: procedures are judged only by later runs, and logins only by connections (see step 1).
 
-So the system does not only accumulate memory; it also adjusts how it writes memory, based on its own mistakes.
+If you merely mention a remembered habit again, the plugin does not make it stricter; `/rsi-memory` shows how often you mentioned it since.
+
+The proposer's addendum (`~/.dsh/rsi/proposer-addendum.md`) is not changed in the background. To try a new one, run `npm run rsi:improve-proposer` by hand.
 
 ### Constraints on background work
 
-- **Budget**: 200k tokens per day by default. When it runs out, background work pauses until the next UTC day and the next session tells you. 20k tokens of each day are kept for reviewing, so patches proposed that day can still finish the pipeline.
+- **Budget**: 200k tokens per day by default. When it runs out, background work pauses until the next UTC day and the next session tells you. 20k tokens of each day are kept for reviewing, so patches proposed that day can still finish the pipeline. Extracting habits and procedures has its own cap of 500k tokens per day; neither affects the other.
 - **One process at a time**: when several dsh processes (web, desktop, another profile) share `~/.dsh/rsi`, a lease (`state/leader.json`) lets only one of them run background evolution. Sessions in the other processes are still learned from.
 - **Auditable**: every model call is logged in `proposals/log/` (with token usage and duration); every review, merge and revert is recorded; every change to memory is a git commit.
 
@@ -255,24 +289,27 @@ So the system does not only accumulate memory; it also adjusts how it writes mem
 ## Where memory lives and how it takes effect
 
 ```
-~/.dsh/rsi/                         # a separate git repository
+~/.dsh/rsi/                         # a separate git repository (optional personal git origin auto-syncs across machines)
+├── PORTABLE_MEMORY.md              # auto-maintained, redacted personal profile for AGENTS.md / ChatGPT / Cursor / Claude; read it before sharing
 ├── user/preferences.md             # personal preferences (all projects)
 ├── invariant/
 │   ├── guardrails.md               # general guardrails (all projects)
+│   ├── skills/rsi-<name>/SKILL.md  # on-demand skills (offloaded long entries, or recurring procedures when enabled)
 │   ├── reflex_guards.json          # global tool guards
 │   └── shadow_guards.json          # global log-only shadow guards (optional)
 ├── projects/<project>/
-│   ├── meta.json                   # project root and other metadata
-│   ├── 1_declarative_memory.md     # project memory
-│   ├── 2_tool_guidance.json        # tool pitfall guidance
+│   ├── meta.json                   # project root, normalized git remote URL, and metadata
+│   ├── 1_declarative_memory.md     # project memory (hot tier)
+│   ├── 2_tool_guidance.json        # tool pitfall & safe access-map guidance
 │   ├── 4_reflex_guards.json        # project tool guards
 │   ├── shadow_guards.json          # project log-only shadow guards (optional)
-│   └── skills/rsi-<name>/SKILL.md   # project skills
+│   └── skills/rsi-<name>/SKILL.md  # project on-demand skills (offloaded long entries, or procedures when enabled)
+├── archive/skills/                 # unused low-ROI skills archived automatically
 ├── pending/                        # patches waiting for confirmation
-├── proposer-addendum.md            # the proposer's addendum (step 9)
+├── proposer-addendum.md            # the proposer's addendum (changes only when you run the improvement by hand)
 ├── adoptions.jsonl / reviews.jsonl # adoption and review records
 ├── proposals/log/                  # audit log of model calls
-├── state/                          # lease, session summaries, compaction state, guard hits, …
+├── state/                          # this machine only: remembered logins, lease, session summaries, guard hits, …
 └── usage/                          # daily token usage
 ```
 
@@ -325,6 +362,7 @@ Put an array of rules in `~/.dsh/rsi/projects/<project>/shadow_guards.json` (or 
 | `/rsi-memory` | Show active memory, the recurrence summary, patches waiting for confirmation (with diffs) and entries that may be stale |
 | `/rsi-remember <text>` | Write a lasting rule yourself, to the current project by default; add `--user` to store it as a personal preference. It skips proposal and review and is applied directly (caps and safety checks still apply), from the next session on |
 | `/rsi-forget <number or keyword>` | Delete a memory entry and record a lesson, so it is not learned again from old sessions |
+| `/rsi-restore <id>` | Undo a self-correction for good; ids are listed in `/rsi-memory` |
 | `/rsi-diag` | Print a redacted diagnostic summary (versions, capacities, review/trial/compaction health) with no paths or memory text |
 | `/rsi-review` | List patches waiting for confirmation |
 | `/rsi-approve <id>` / `/rsi-reject <id>` | Approve or reject a pending patch |
@@ -342,6 +380,15 @@ Add a `config` block for `rsi-memory` in your profile's `cordis.patch.yml` (ever
     budget:
       dailyTokens: 200000    # daily token cap for background work, 200k by default
       perEpisodeTokens: 200000
+    extract:
+      enabled: true          # let the model extract habits after a session; false uses rules only
+      dailyTokens: 500000    # daily token cap for extracting habits and procedures, separate from budget
+    selfCheck:               # correct habits against your own past words, procedures against later runs, logins against connections
+      enabled: true
+    procedures:              # save ways that worked as on-demand skills after a session (off by default)
+      enabled: false
+    machineAccess:           # remember on this machine how to log in to your servers, never a password
+      enabled: true
     maxTokens: 32768         # output cap for one background model call
     idleExtractMs: 600000    # idle time before a session's friction is extracted, 10 minutes by default
     startupDelayMs: 60000    # delay before scanning past sessions after start, 60 seconds by default
@@ -353,10 +400,10 @@ The MCP memory file is located through the `MEMORY_FILE_PATH` environment variab
 
 ## Privacy and security
 
-- **Session excerpts are sent to the model**: when proposing and reviewing memory, redacted session excerpts (your words, tool call arguments, error messages) are sent to the model provider configured in dsh, and nowhere else.
+- **Session content is sent to the model**: extracting habits and procedures sends a redacted, condensed copy of the whole session (your messages, the agent's replies, tool call arguments, error messages, the last line of command output); proposing and reviewing memory sends redacted excerpts. This goes to the model provider configured in dsh, and nowhere else.
 - **Memory may contain details of your environment**, such as host addresses, SSH user names and directory paths. They are stored only in `~/.dsh/rsi/` on your machine, injected into the system prompt of relevant sessions, and therefore also sent to the model provider along with those sessions. Use `/rsi-forget` to remove any entry you do not want kept.
 - It never reads `~/.dsh/.credentials.yaml` and never writes API keys or plaintext credentials to disk.
-- Extracted friction samples, audit logs and guard hits are redacted before they are written to disk. Redaction is rule-based and cannot catch every format of sensitive data.
+- Extracted friction samples, audit logs and guard hits are redacted before they are written to disk. Near any mention of a password, and where something is asked for to log in or unlock, every word that could be one is hidden. Redaction is still rule-based and cannot catch every way of writing a password, and dsh keeps its own session logs, so use SSH keys instead of typing passwords into a chat.
 - Untrusted session data is isolated in `<untrusted_episode_data>` in proposal prompts, so it cannot be used to escalate privileges or weaken guardrails.
 - `AGENTS.md` and MCP memory are only read, never written, and their full text is never copied into the memory repository.
 - All memory stays in `~/.dsh/rsi/`; the plugin never modifies your project repositories or their git state.

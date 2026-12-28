@@ -6,6 +6,7 @@
  *   node --experimental-transform-types scripts/gen-dsh-paths.ts
  */
 
+import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
@@ -62,7 +63,6 @@ for (const pkg of ['zod', 'chokidar', 'js-yaml', 'semver', 'resolve.exports']) {
 const outConfig = {
   extends: './tsconfig.json',
   compilerOptions: {
-    baseUrl: '.',
     skipLibCheck: true,
     noUncheckedIndexedAccess: false,
     noImplicitAny: false,
@@ -77,3 +77,33 @@ const outConfig = {
 const outPath = path.join(pluginRoot, 'tsconfig.integration.json')
 fs.writeFileSync(outPath, `${JSON.stringify(outConfig, null, 2)}\n`, 'utf8')
 console.log(`Generated ${outPath} with ${Object.keys(mappedPaths).length} path mappings from ${dshRoot}`)
+
+if (process.argv.includes('--typecheck')) {
+  const localTsc = path.join(pluginRoot, 'node_modules', '.bin', 'tsc')
+  const dshTsc = path.join(dshRoot, 'node_modules', '.bin', 'tsc')
+  const tscBin = fs.existsSync(localTsc) ? localTsc : dshTsc
+  const res = spawnSync(tscBin, ['-p', outPath, '--noEmit', '--pretty', 'false'], {
+    encoding: 'utf8',
+    cwd: pluginRoot,
+  })
+  const dshRelPrefix = `${toRel(dshRoot)}/`
+  const lines = `${res.stdout ?? ''}${res.stderr ?? ''}`.split(/\r?\n/)
+  const pluginErrors: string[] = []
+  let skipContinuation = false
+  for (const line of lines) {
+    if (!line.trim()) continue
+    if (/^\S.*(?::\d+:\d+|\(\d+,\d+\)):\s+error TS\d+:/.test(line)) {
+      const normalized = line.startsWith('.') ? line : `./${line}`
+      const isUpstreamDshInternal = normalized.startsWith(dshRelPrefix) || line.startsWith(`${dshRoot}/`)
+      skipContinuation = isUpstreamDshInternal
+      if (!isUpstreamDshInternal) pluginErrors.push(line)
+    } else if (!skipContinuation && !/^Found \d+ errors? in /.test(line) && !/^Errors\s+Files$/.test(line) && !/^\s+\d+\s+\.\.\//.test(line)) {
+      pluginErrors.push(line)
+    }
+  }
+  if (pluginErrors.length > 0) {
+    process.stderr.write(`${pluginErrors.join('\n')}\n`)
+    process.exit(2)
+  }
+  console.log('Integration typecheck passed (0 errors in plugin src/tests/scripts against dsh types).')
+}

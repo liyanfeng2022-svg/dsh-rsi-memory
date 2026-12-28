@@ -31,7 +31,7 @@ export interface AdoptionRecord {
 
 /** Later outcome of an adoption, appended to the same ledger. */
 export interface AdoptionEvent {
-  event: 'kept' | 'rolled_back' | 'forgotten'
+  event: 'kept' | 'rolled_back' | 'forgotten' | 'archived_low_roi' | 'corrected'
   patchId: string
   at: string
   reason: string
@@ -78,8 +78,16 @@ export function appendAdoptionEvent(rsiDir: string, event: AdoptionEvent): strin
   return file
 }
 
-/** Adoptions still in memory (not rolled back or forgotten). */
+/**
+ * Adoptions still in memory (not rolled back or forgotten). An event only ends adoptions written
+ * before it: the same content learned again has the same patch id, and is in memory again.
+ */
 export function activeAdoptions(rsiDir: string): AdoptionRecord[] {
-  const removed = new Set(readAdoptionEvents(rsiDir).filter(e => e.event !== 'kept').map(e => e.patchId))
-  return readAdoptions(rsiDir).filter(a => !removed.has(a.patchId))
+  let active: AdoptionRecord[] = []
+  for (const line of readLedgerLines(rsiDir)) {
+    if (!line) continue
+    if (typeof line.event !== 'string') active.push(line as AdoptionRecord)
+    else if (line.event !== 'kept') active = active.filter(a => a.patchId !== line.patchId)
+  }
+  return active
 }

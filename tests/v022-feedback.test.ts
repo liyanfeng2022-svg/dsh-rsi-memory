@@ -146,7 +146,7 @@ describe('v0.2.2 multi-environment feedback fixes', () => {
         topicKeys: ['domain:proj-1|command_retry_chain|cmd:sqlite3:exit_1'],
       })
 
-      const sessions = []
+      const sessions: Parameters<typeof evaluateTrials>[1][number][] = []
       // Before: 10 clean sessions (0 affected)
       for (let i = 0; i < 10; i++) {
         sessions.push({

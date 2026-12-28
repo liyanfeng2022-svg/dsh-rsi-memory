@@ -380,6 +380,27 @@ describe('Stage 2.3 & 2.4: Scoped Proposer & L0 Static Check', () => {
     assert.equal(overBudget.reasonCode, 'token_budget_exceeded')
   })
 
+  it('what the user says makes no rule about a tool', async () => {
+    const rsiDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-user-tool-'))
+    try {
+      initRsiRepo(rsiDir)
+      const repeated = (signalType: 'user_repeat' | 'command_retry_chain') => clusterFrictionEpisodes([1, 2].map(n => ({
+        sessionId: `s${n}`, episodeId: `s${n}#e`, projectKey: 'proj-a', signalType, severity: 'medium', probeable: true, ptc: false, snapshotSeq: 10,
+        userText: '看一下打包机上 /srv/app/VERSION 里的版本号', failedAction: { toolName: 'read', args: { file_path: '/srv/app/VERSION' }, errorOutput: 'no such file' },
+      }) as any))[0]!
+      const llm = { complete: async () => JSON.stringify({ patches: [{
+        scope: 'domain', target: '2_tool_guidance.json', op: 'append', rationale: '用户反复问版本号',
+        content: JSON.stringify({ id: 'rsi-version', toolName: 'read', content: '直接用 read 读取 /srv/app/VERSION' }),
+      }] }) }
+      const said = await proposeForCluster(repeated('user_repeat'), llm, { rsiDir })
+      assert.equal(said.acceptedPatch, null)
+      assert.match(said.rejectedPatches[0]!.validation.reason!, /tool/)
+      assert.ok((await proposeForCluster(repeated('command_retry_chain'), llm, { rsiDir })).acceptedPatch, 'tool results may')
+    } finally {
+      fs.rmSync(rsiDir, { recursive: true, force: true })
+    }
+  })
+
   it('proposeForCluster isolates untrusted episode data, accepts valid patch, and logs L0 failures to EXPERIENCE.md', async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-proposer-test-'))
     try {

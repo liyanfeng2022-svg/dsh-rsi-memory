@@ -18,6 +18,7 @@
  *    corresponding scope's `EXPERIENCE.md` as a negative sample (`negative_human_reject`), and removes the pending queue file.
  */
 
+import { evidenceFor, mergeEvidence, ownWords, recordEvidence, uniteQuotes, type EntryEvidence } from '../evolution/evidence.ts'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
@@ -41,6 +42,7 @@ import type {
 import { markClusterReviewed } from '../evolution/proposal-index.ts'
 import { appendAdoption } from '../evolution/adoption.ts'
 import { appendReviewLog } from '../evolution/review-log.ts'
+import { habitId, readCandidates, removeCandidate, type HabitCandidate } from '../evolution/habit-candidates.ts'
 import type { RememberCommandResult } from './remember.ts'
 
 export interface ApproveCommandsOptions {
@@ -387,8 +389,16 @@ function applyReflexGuardPatch(
 }
 
 /** A merged record settles every source cluster it was built from. */
-function reviewedClusterIds(record: PendingPatchRecord): string[] {
+export function reviewedClusterIds(record: PendingPatchRecord): string[] {
   return record.mergedFrom?.length ? record.mergedFrom.map(m => m.clusterId) : [record.clusterId]
+}
+
+/** Take a proposal off the list without counting it as a lesson; its cluster waits for new evidence. */
+export function dropPendingPatch(rsiDir: string, id: string, now: Date): void {
+  const found = listPendingPatches(rsiDir).find(i => i.record.id === id)
+  if (!found) return
+  for (const clusterId of reviewedClusterIds(found.record)) markClusterReviewed(rsiDir, clusterId, 'rejected', now)
+  fs.unlinkSync(found.filePath)
 }
 
 /**
@@ -400,6 +410,10 @@ export function handleReviewCommand(
 ): RememberCommandResult {
   const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir)
   const items = listPendingPatches(rsiDir)
+  const candidates = readCandidates(rsiDir)
+  if (items.length === 0 && candidates.length > 0) {
+    return { kind: 'success', text: renderCandidates(candidates) }
+  }
   if (items.length === 0) {
     return {
       kind: 'success',
@@ -432,11 +446,20 @@ export function handleReviewCommand(
     )
     blocks.push(lines.join('\n'))
   }
+  if (candidates.length > 0) blocks.push(renderCandidates(candidates))
 
   return {
     kind: 'success',
     text: blocks.join('\n\n'),
   }
+}
+
+function renderCandidates(candidates: readonly HabitCandidate[]): string {
+  return [
+    `有 **${candidates.length}** 条推测出来的习惯，还没有生效；在别的会话再次出现时会自动转正：`,
+    ...candidates.map(c => `- \`${c.id}\` [${c.projectKey ?? c.patch.scope}] ${c.patch.content.replace(/^- /, '')}（${c.patch.rationale}）`),
+    '> 现在就确认：`/rsi-approve <id>`；不要：`/rsi-reject <id>`',
+  ].join('\n')
 }
 
 export function parseApproveArgs(rawInput: string): { id: string; editedContent?: string } | null {
@@ -465,6 +488,22 @@ export function parseRejectArgs(rawInput: string): { id: string; reason: string 
   }
 }
 
+/** The user's words behind a patch being written: its own quotes plus those of the entry it updates. */
+function approvedEvidence(
+  rsiDir: string, patch: ProposedPatch, projectKey: string | null, byUser: boolean, now: Date,
+): EntryEvidence | null {
+  if (!patch.target.endsWith('.md') || patch.target.startsWith('skills/')) return null
+  const own = patch.quotes?.length ? { quotes: patch.quotes, partial: patch.quotesPartial === true } : null
+  const replaced = patch.op === 'replace_entry' ? patch.replacesEntry : undefined
+  // After a change of mind the old words must not bring the old habit back, but details carried
+  // over from it are not invented either: the evidence is partial.
+  const old = replaced && !patch.supersedes ? evidenceFor(rsiDir, replaced) : null
+  const found = mergeEvidence(replaced ? [old, own] : [own])
+  if (!byUser) return found
+  const approved = ownWords(patch.content, projectKey, now)
+  return { quotes: uniteQuotes(found?.quotes ?? [], approved.quotes), partial: false }
+}
+
 /**
  * `/rsi-approve <id> [--edit <new content>]` handler.
  */
@@ -482,6 +521,16 @@ export async function handleApproveCommand(
 
   const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir)
   const now = (options.now ?? (() => new Date()))()
+
+  const candidate = readCandidates(rsiDir).find(c => c.id === parsed.id)
+  if (candidate) {
+    const { projectKey, patch } = candidate
+    const queued = enqueuePendingPatch(rsiDir, habitId('habit', projectKey, patch.content), projectKey, patch, now)
+    const edit = parsed.editedContent !== undefined ? ` --edit ${parsed.editedContent}` : ''
+    const res = await handleApproveCommand(`${queued.id}${edit}`, options)
+    if (res.kind === 'success') removeCandidate(rsiDir, candidate.id)
+    return res
+  }
 
   return await withRsiLock(rsiDir, () => {
     initRsiRepo(rsiDir)
@@ -553,7 +602,11 @@ export async function handleApproveCommand(
       timestamp: now.toISOString(),
     })
 
-    const adoptionPath = appendAdoption(rsiDir, {
+    // A removal adds nothing that could later be tried out or rolled back.
+    const removal = effectivePatch.op === 'remove_entry'
+    const evidence = removal ? null : approvedEvidence(rsiDir, effectivePatch, record.projectKey, options.reviewedBy !== 'gate', now)
+    const evidenceFile = evidence ? recordEvidence(rsiDir, effectivePatch.content, evidence, now) : null
+    const adoptionPath = removal ? null : appendAdoption(rsiDir, {
       adoptedAt: now.toISOString(),
       patchId: record.id,
       scope: effectivePatch.scope,
@@ -572,11 +625,11 @@ export async function handleApproveCommand(
       by: options.reviewedBy ?? 'human',
       scope: effectivePatch.scope,
       target: effectivePatch.target,
-      contentPreview: effectivePatch.content.trim().slice(0, 200),
+      contentPreview: (removal ? `删除：${effectivePatch.replacesEntry ?? ''}` : effectivePatch.content.trim()).slice(0, 200),
       ...(parsed.editedContent !== undefined ? { originalPreview: record.patch.content.trim().slice(0, 200) } : {}),
     })
 
-    const pathsToCommit = [targetPath, expPath, adoptionPath, reviewLogPath]
+    const pathsToCommit = [targetPath, expPath, ...(adoptionPath ? [adoptionPath] : []), ...(evidenceFile ? [evidenceFile] : []), reviewLogPath]
     if (effectivePatch.scope === 'domain' && record.projectKey) {
       const metaPath = path.join(rsiDir, 'projects', record.projectKey, 'meta.json')
       if (fs.existsSync(metaPath)) pathsToCommit.push(metaPath)
@@ -629,6 +682,22 @@ export async function handleRejectCommand(
   const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir)
   const now = (options.now ?? (() => new Date()))()
 
+  const candidate = readCandidates(rsiDir).find(c => c.id === parsed.id)
+  if (candidate) {
+    removeCandidate(rsiDir, parsed.id)
+    appendReviewLog(rsiDir, {
+      timestamp: now.toISOString(),
+      patchId: candidate.id,
+      decision: 'reject',
+      by: options.reviewedBy ?? 'human',
+      scope: candidate.patch.scope,
+      target: candidate.patch.target,
+      contentPreview: candidate.patch.content.trim().slice(0, 200),
+      ...(parsed.reason ? { note: parsed.reason } : {}),
+    })
+    return { kind: 'success', text: `已删除推测的习惯 \`${parsed.id}\`。` }
+  }
+
   return await withRsiLock(rsiDir, () => {
     initRsiRepo(rsiDir)
     const items = listPendingPatches(rsiDir)
@@ -642,7 +711,7 @@ export async function handleRejectCommand(
 
     const { record, filePath: pendingFilePath } = found
     const expPath = appendExperienceEntry(rsiDir, record.patch.scope, record.projectKey, {
-      kind: 'negative_human_reject',
+      kind: options.reviewedBy === 'gate' ? 'negative_gate_reject' : 'negative_human_reject',
       clusterId: record.clusterId,
       target: record.patch.target,
       summary: `Rejected patch ${record.id} (${record.patch.content.slice(0, 120)})`,

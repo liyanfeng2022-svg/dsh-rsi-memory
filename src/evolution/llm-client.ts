@@ -56,6 +56,12 @@ export interface LlmCallLogEntry {
   error?: string
 }
 
+/** The provider never answered (network, auth, quota): nothing was spent, and retrying later may work. */
+export class LlmUnavailableError extends Error {}
+
+/** The model ran but gave no answer text, usually because reasoning used up the output budget. */
+export class LlmNoAnswerError extends Error {}
+
 export interface LlmClient {
   complete(
     system: string,
@@ -94,6 +100,18 @@ export function estimateCallUsage(
       ? reported.totalTokens
       : inputTokens + outputTokens
   return { inputTokens, outputTokens, totalTokens }
+}
+
+/** Usage of a failed call: an estimate if the model produced anything, else only what was reported. */
+function failedCallUsage(
+  system: string,
+  messages: readonly LlmMessage[],
+  output: string,
+  reported: Partial<LlmTokenUsage> | undefined,
+  answered: boolean,
+): LlmTokenUsage {
+  if (answered || reported) return estimateCallUsage(system, messages, output, reported)
+  return { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
 }
 
 /**
@@ -321,13 +339,13 @@ export function createHostLlmClient(
             system,
             messages: [...messages],
             output: '',
-            usage: estimateCallUsage(system, messages, ''),
+            usage: failedCallUsage(system, messages, '', undefined, false),
             durationMs: Math.round(performance.now() - startMs),
             error: errMsg,
           },
           options,
         )
-        throw new Error(errMsg)
+        throw new LlmUnavailableError(errMsg)
       }
 
       // Only pass reasoningEffort when the resolved model explicitly declares support for it
@@ -382,10 +400,15 @@ export function createHostLlmClient(
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
       })
 
+      let output = ''
+      let reportedUsage: Partial<LlmTokenUsage> | undefined
+      let finishKind: string | undefined
+
+      // Writes to the variables above, so a call that fails midway still knows what it used.
       const runStream = async (req: Parameters<HostLlmServiceLike['stream']>[0]) => {
-        let out = ''
-        let usage: Partial<LlmTokenUsage> | undefined
-        let kindOut: string | undefined
+        output = ''
+        reportedUsage = undefined
+        finishKind = undefined
         const iterable = await llm.stream(req)
         for await (const chunk of iterable) {
           // dsh reports provider failures (quota, auth, network) as a terminal `finish`
@@ -395,9 +418,9 @@ export function createHostLlmClient(
             const kind = chunk.reason?.kind
             if (kind === 'error' || kind === 'aborted') {
               const failure = chunk.reason?.failure
-              throw new Error(`Host LLM call ${kind}: ${failure?.message ?? failure?.code ?? JSON.stringify(failure ?? {})}`)
+              throw new LlmUnavailableError(`Host LLM call ${kind}: ${failure?.message ?? failure?.code ?? JSON.stringify(failure ?? {})}`)
             }
-            kindOut = kind
+            finishKind = kind
             continue
           }
           // Only answer text counts; reasoning deltas and tool-call deltas are not output.
@@ -408,38 +431,28 @@ export function createHostLlmClient(
           if (textDelta) {
             // If a final message event repeats the full text that was already streamed via deltas, avoid doubling
             if (chunk?.type === 'message' || chunk?.type === 'assistant/message') {
-              if (!out) out = textDelta
+              if (!output) output = textDelta
             } else {
-              out += textDelta
+              output += textDelta
             }
           }
           const u = extractUsageFromStreamChunk(chunk)
-          if (u) usage = { ...usage, ...u }
+          if (u) reportedUsage = Object.assign({}, reportedUsage, u)
         }
-        return { out, usage, kindOut }
       }
 
       const streamReq = buildStreamReq(effectiveEffort)
-      let output = ''
-      let reportedUsage: Partial<LlmTokenUsage> | undefined
-      let finishKind: string | undefined
 
       try {
         try {
-          const res = await runStream(streamReq)
-          output = res.out
-          reportedUsage = res.usage
-          finishKind = res.kindOut
+          await runStream(streamReq)
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err)
           if (
             effectiveEffort !== undefined &&
             (/UNSUPPORTED_REASONING_EFFORT/i.test(msg) || /does not support reasoning effort/i.test(msg))
           ) {
-            const retryRes = await runStream(buildStreamReq(undefined))
-            output = retryRes.out
-            reportedUsage = retryRes.usage
-            finishKind = retryRes.kindOut
+            await runStream(buildStreamReq(undefined))
           } else {
             throw err
           }
@@ -448,7 +461,7 @@ export function createHostLlmClient(
         // An empty answer is a failed call, not a bad patch: recording it as an L0 rejection
         // would mark the cluster settled without the model ever answering.
         if (output.trim() === '') {
-          throw new Error(
+          throw new LlmNoAnswerError(
             `Host LLM call returned no answer text (finish: ${finishKind ?? 'unknown'}, maxTokens: ${streamReq.maxTokens}); `
             + 'a reasoning model may have spent the whole output budget on reasoning',
           )
@@ -471,8 +484,14 @@ export function createHostLlmClient(
           options,
         )
         return output
-      } catch (err) {
-        const usage = estimateCallUsage(system, messages, output, reportedUsage)
+      } catch (cause) {
+        const answered = output !== '' || finishKind !== undefined
+        const usage = failedCallUsage(system, messages, output, reportedUsage, answered)
+        // A stream that threw before producing anything is as unreachable as a reported failure.
+        const err =
+          answered || cause instanceof LlmUnavailableError || cause instanceof LlmNoAnswerError
+            ? cause
+            : new LlmUnavailableError(cause instanceof Error ? cause.message : String(cause), { cause })
         appendLlmCallLog(
           {
             timestamp,
@@ -584,13 +603,13 @@ export function createOpenAiHttpLlmClient(
             system,
             messages: [...messages],
             output: '',
-            usage: estimateCallUsage(system, messages, ''),
+            usage: failedCallUsage(system, messages, '', undefined, false),
             durationMs: Math.round(performance.now() - startMs),
             error: errMsg,
           },
           options,
         )
-        throw new Error(errMsg)
+        throw new LlmUnavailableError(errMsg)
       }
 
       const endpoint = baseUrl.endsWith('/chat/completions')
@@ -646,7 +665,7 @@ export function createOpenAiHttpLlmClient(
         )
         return output
       } catch (err) {
-        const usage = estimateCallUsage(system, messages, output, reportedUsage)
+        const usage = failedCallUsage(system, messages, output, reportedUsage, output !== '')
         appendLlmCallLog(
           {
             timestamp,

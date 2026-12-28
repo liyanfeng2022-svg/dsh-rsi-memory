@@ -1,7 +1,6 @@
 /**
  * Unit tests for v0.3.0 passive discovery, stale-memory self-healing, and dsh 0.3.0 compatibility:
- * 1. Safe access map (`env_access_discovery`): `.env` variable names (zero secret values), passwordless
- *    SSH aliases / jump hosts (rejecting `sshpass`), and stripped endpoint metadata from credential messages.
+ * 1. Safe access map (`env_access_discovery`): `.env` variable names (zero secret values).
  * 2. Cross-session repeated environment probes (`discoveries/` index, emitted at >= 2 sessions).
  * 3. Objective stale-memory recovery (`stale_memory_recovery` -> `replace_entry` prompt hint).
  * 4. dsh 0.3.0 `llm.resolveModelInfo` async `reasoning.efforts` detection & `client-hmr` host runner patch.
@@ -18,8 +17,6 @@ import { createHostLlmClient } from '../src/evolution/llm-client.ts'
 import { buildHostRunnerPatch } from '../src/evolution/propose-cli.ts'
 import {
   extractEnvVarNamesOnly,
-  extractSafeEndpointFromCredentialMessage,
-  parsePasswordlessSshTarget,
 } from '../src/extractor/passive-discovery.ts'
 import { resolveProjectKey } from '../src/loader/project-key.ts'
 import { ensureProjectDir, initRsiRepo } from '../src/loader/rsi-repo.ts'
@@ -62,31 +59,6 @@ describe('v0.3.0 safe access map & zero-secret guarantees', () => {
     assert.deepEqual(names, ['DATABASE_URL', 'PORT', 'SERVICE_API_KEY'])
     assert.equal(JSON.stringify(names).includes('UltraSecretPass123'), false)
     assert.equal(JSON.stringify(names).includes('sk-live-'), false)
-  })
-
-  it('recognizes passwordless SSH aliases and jump hosts while rejecting sshpass or piped passwords', () => {
-    const secrets = new Set(['MySecretPass!9'])
-    const ok = parsePasswordlessSshTarget("ssh -J bastion -p 2222 deploy@oc17 'df -h'", secrets)
-    assert.deepEqual(ok, {
-      target: 'deploy@oc17',
-      user: 'deploy',
-      host: 'oc17',
-      port: '2222',
-      jumpHost: 'bastion',
-    })
-
-    assert.equal(parsePasswordlessSshTarget("sshpass -p 'MySecretPass!9' ssh root@oc17 'ls'", secrets), null)
-    assert.equal(parsePasswordlessSshTarget("printf 'MySecretPass!9\\n' | ssh root@oc17", secrets), null)
-  })
-
-  it('strips raw passwords from user messages while retaining non-sensitive host, port, and username', () => {
-    const raw = '测试机 192.0.2.50:2222 账号 deploy_ro 密码是 MySecretPass!9'
-    const res = extractSafeEndpointFromCredentialMessage(raw, new Set(['MySecretPass!9']))
-    assert.ok(res)
-    assert.equal(res.endpointKey, 'endpoint:192.0.2.50_2222')
-    assert.match(res.summary, /192\.0\.2\.50:2222/)
-    assert.match(res.summary, /deploy_ro/)
-    assert.equal(res.summary.includes('MySecretPass!9'), false)
   })
 })
 

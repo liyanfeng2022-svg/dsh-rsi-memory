@@ -15,6 +15,7 @@ import { listPendingPatches } from '../commands/approve.ts'
 import { readReviewLog, summarizeReviewLessons } from './review-log.ts'
 import { redactSensitiveText } from '../extractor/redact.ts'
 import { getDefaultRsiDir } from '../loader/rsi-repo.ts'
+import { parseSkillMarkdownContent } from '../loader/skill-provider.ts'
 import type { SessionEventRow } from '../sessions/reader.ts'
 import type { ExternalMemorySource } from './external-memory.ts'
 import {
@@ -41,6 +42,8 @@ export interface ProposeClusterOptions extends L0ValidationOptions {
   /** Rules the user already wrote in AGENTS.md / MCP memory for this cluster's scope. */
   externalMemory?: ExternalMemorySource[]
 }
+
+const SAID_BY_USER: ReadonlySet<string> = new Set(['user_repeat', 'user_statement'])
 
 export const PROPOSER_ADDENDUM_FILE = 'proposer-addendum.md'
 
@@ -87,7 +90,7 @@ export function resolveExperienceFilePath(
 }
 
 export interface ExperienceEntryInput {
-  kind: 'positive' | 'negative_l0' | 'negative_human_reject'
+  kind: 'positive' | 'negative_l0' | 'negative_human_reject' | 'negative_gate_reject'
   clusterId: string
   target?: string
   summary: string
@@ -151,9 +154,30 @@ export function loadScopeMemoryFiles(
     }
   }
 
+  const summarizeSkillsDir = (skillsDir: string): string => {
+    if (!fs.existsSync(skillsDir)) return ''
+    const lines: string[] = []
+    try {
+      for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue
+        const skillFile = path.join(skillsDir, entry.name, 'SKILL.md')
+        if (!fs.existsSync(skillFile)) continue
+        const parsed = parseSkillMarkdownContent(readSafe(skillFile), skillFile)
+        if (parsed) {
+          lines.push(`- ${parsed.name}: ${parsed.description}`)
+        }
+      }
+    } catch {
+      return ''
+    }
+    return lines.sort().join('\n')
+  }
+
   if (scope === 'invariant') {
     files['guardrails.md'] = readSafe(path.join(rsiDir, 'invariant', 'guardrails.md'))
     files['reflex_guards.json'] = readSafe(path.join(rsiDir, 'invariant', 'reflex_guards.json'))
+    const invSkills = summarizeSkillsDir(path.join(rsiDir, 'invariant', 'skills'))
+    if (invSkills) files['invariant/skills/* (existing RSI skills)'] = invSkills
   } else if (scope === 'user') {
     files['preferences.md'] = readSafe(path.join(rsiDir, 'user', 'preferences.md'))
   } else if (scope === 'domain' && projectKey) {
@@ -161,10 +185,14 @@ export function loadScopeMemoryFiles(
     files['1_declarative_memory.md'] = readSafe(path.join(projDir, '1_declarative_memory.md'))
     files['2_tool_guidance.json'] = readSafe(path.join(projDir, '2_tool_guidance.json'))
     files['4_reflex_guards.json'] = readSafe(path.join(projDir, '4_reflex_guards.json'))
+    const projSkills = summarizeSkillsDir(path.join(projDir, 'skills'))
+    if (projSkills) files['skills/* (existing project RSI skills)'] = projSkills
     const globalUser = readSafe(path.join(rsiDir, 'user', 'preferences.md')).trim()
     if (globalUser) files['user/preferences.md (global read-only, do not duplicate)'] = globalUser
     const globalInv = readSafe(path.join(rsiDir, 'invariant', 'guardrails.md')).trim()
     if (globalInv) files['invariant/guardrails.md (global read-only, do not duplicate)'] = globalInv
+    const invSkills = summarizeSkillsDir(path.join(rsiDir, 'invariant', 'skills'))
+    if (invSkills) files['invariant/skills/* (global read-only RSI skills)'] = invSkills
   }
 
   const expPath = resolveExperienceFilePath(rsiDir, scope, projectKey)
@@ -330,11 +358,14 @@ export async function proposeForCluster(
       ;(rawCandidate as any).evidenceEpisodeIds = cluster.representatives.map(r => r.episodeId)
     }
 
-    const validation = validateProposedPatchL0(rawCandidate, {
-      ...options,
-      rsiDir,
-      projectKey: cluster.projectKey,
-    })
+    // What a tool can do shows in its results, not in what the user keeps asking for.
+    const validation: L0ValidationResult = SAID_BY_USER.has(cluster.signalType) && (rawCandidate as any)?.target === '2_tool_guidance.json'
+      ? { valid: false, reasonCode: 'invalid_scope_target', reason: `Statements of the user (${cluster.signalType}) are no evidence for tool guidance` }
+      : validateProposedPatchL0(rawCandidate, {
+          ...options,
+          rsiDir,
+          projectKey: cluster.projectKey,
+        })
 
     if (!validation.valid) {
       rejectedPatches.push({ rawPatch: rawCandidate, validation })

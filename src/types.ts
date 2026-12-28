@@ -3,6 +3,9 @@
  * Strictly aligned with IMPLEMENTATION.md Section 2.3 and Section 4.
  */
 
+import type { UserQuote } from './evolution/evidence.ts'
+
+
 export interface ProjectKey {
   /** Directory name under ~/.dsh/rsi/projects/, e.g. 'monitor-3f9a1c2e' (readable prefix + short hash) */
   key: string
@@ -11,6 +14,8 @@ export interface ProjectKey {
   root: string
   /** Only present for git projects */
   gitCommonDir?: string
+  /** Normalized, credential-free git origin URL (e.g. `github.com/owner/repo`) for cross-machine alignment */
+  remoteUrl?: string
 }
 
 export type FrictionSignalType =
@@ -104,7 +109,7 @@ export interface FrictionEpisode {
      * correcting the agent: such facts change and must be stored dated and expiring, if at all.
      */
     correctionReason?: string
-    /** env_access_discovery: category key such as `ssh_alias:oc17`, `env_keys:.env.local`, `toolchain:pytest` */
+    /** env_access_discovery: category key such as `env_keys:.env.local`, `toolchain:pytest` */
     discoveryCategory?: string
     /** stale_memory_recovery: exact existing memory bullet/entry that failed and should be replaced via replace_entry */
     staleMemoryEntry?: string
@@ -195,6 +200,12 @@ export interface ProposedPatch {
    * `"<来源标签>: <对方原句>"`。带此字段的补丁在门控时转人工审批，不自动生效。
    */
   conflictsWith?: string
+  /** 支持这条内容的用户原话；合入时写入 evidence.jsonl */
+  quotes?: UserQuote[]
+  /** 内容有一部分没有用户原话支持 */
+  quotesPartial?: boolean
+  /** 用户推翻了被替换的旧条目：不继承它的原话，沿用的细节算作没有原话支持 */
+  supersedes?: boolean
 }
 
 export interface PendingPatchRecord {

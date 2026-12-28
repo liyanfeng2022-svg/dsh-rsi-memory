@@ -13,6 +13,7 @@ import {
   type MemoryFileRef,
 } from '../src/evolution/compact.ts'
 import { createHostLlmClient, type LlmCallOptions, type LlmClient, type LlmMessage } from '../src/evolution/llm-client.ts'
+import { REWRITE_CHECK_SYSTEM } from '../src/evolution/rewrite-check.ts'
 import { initRsiRepo } from '../src/loader/rsi-repo.ts'
 import { formatMemoryList } from '../src/commands/memory.ts'
 
@@ -44,7 +45,8 @@ describe('memory compaction anti-thrash (maintenance-plan section 1)', () => {
       fs.writeFileSync(ref.file, makeLongEntries(3, 180), 'utf8')
       let calls = 0
       const llm: LlmClient = {
-        async complete() {
+        async complete(system: string) {
+          if (system === REWRITE_CHECK_SYSTEM) return '[]'
           calls++
           if (calls === 1) return 'not json at all'
           return JSON.stringify({
@@ -121,6 +123,7 @@ describe('memory compaction anti-thrash (maintenance-plan section 1)', () => {
       let capturedOpts: LlmCallOptions | undefined
       const llm: LlmClient = {
         async complete(system: string, _messages: readonly LlmMessage[], opts?: LlmCallOptions) {
+          if (system === REWRITE_CHECK_SYSTEM) return '[]'
           capturedSystem = system
           capturedOpts = opts
           return JSON.stringify({

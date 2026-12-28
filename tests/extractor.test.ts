@@ -243,7 +243,7 @@ describe('signals, redaction & episode-builder (P0 #2, #3, #4, P1 #9, #10, #12)'
     assert.equal(redactSensitiveText('不要想复杂了，就是页面简单调整'), '不要想复杂了，就是页面简单调整')
     assert.equal(redactSensitiveText('/workspace/dsh-plugin/src/extractor/redact.ts'), '/workspace/dsh-plugin/src/extractor/redact.ts')
     assert.equal(redactSensitiveText('./src/index.ts'), './src/index.ts')
-    assert.equal(redactSensitiveText('yf@203.0.113.10'), 'yf@203.0.113.10')
+    assert.equal(redactSensitiveText('user@203.0.113.10'), 'user@203.0.113.10')
     assert.equal(redactSensitiveText('user@example.com'), 'user@example.com')
     assert.equal(redactSensitiveText("const password = body['password']"), "const password = body['password']")
     assert.equal(redactSensitiveText('export PGPASSWORD="$POSTGRES_PASSWORD"'), 'export PGPASSWORD="$POSTGRES_PASSWORD"')
@@ -469,7 +469,7 @@ describe('natural-language secret redaction value shape', () => {
       assert.ok(isRejected(s), `expected redaction: ${s}`)
     }
     assert.equal(redactSensitiveText('root/Abc12345! 登录 ECS'), 'root/<REDACTED_PASSWORD> 登录 ECS')
-    assert.equal(redactSensitiveText('the password is hunter2x'), 'the password is <REDACTED_SECRET>')
+    assert.equal(redactSensitiveText('the password is hunter2x'), 'the password is <REDACTED_PASSWORD>')
   })
 
   it('keeps numbers, units, empties, prose, type annotations, code references, and paths intact', () => {

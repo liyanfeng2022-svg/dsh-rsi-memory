@@ -15,6 +15,7 @@ import {
   USER_PREFERENCES_SECTION_NAME,
 } from '../src/loader/global.ts'
 import { resolveProjectKey } from '../src/loader/project-key.ts'
+import { renderMemoryPrompt } from '../src/loader/render.ts'
 import {
   cleanExpiredTraces,
   ensureProjectDir,
@@ -129,7 +130,7 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         { rsiDir },
       )
 
-      assert.equal(registeredGlobalSections.length, 3)
+      assert.equal(registeredGlobalSections.length, 4)
       const guardrailsSec = registeredGlobalSections.find(
         s => s.name === INVARIANT_GUARDRAILS_SECTION_NAME,
       )!
@@ -209,6 +210,9 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
       assert.match(domainSections[0]!.text, /\[bash\].*Use pnpm test/)
       assert.equal(domainSections[1]!.order, DOMAIN_DECLARATIVE_MEMORY_ORDER)
       assert.match(domainSections[1]!.text, /Backend port is 8080/)
+      // The working directory may be called anything, so the section says which project it is about.
+      assert.match(domainSections[1]!.text, /current project \(`proj-alpha`\).*follow the entry here/)
+      assert.ok(renderMemoryPrompt(rsiDir, pk).includes(domainSections[1]!.text))
 
       // Verify RsiMemoryPlugin.apply(fakeCtx) wires all 4 services via ctx.inject(deps, cb) (P1-1)
       const injectedDeps: string[][] = []
@@ -253,10 +257,10 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
       assert.deepEqual(appliedSections, [
         INVARIANT_GUARDRAILS_SECTION_NAME,
         USER_PREFERENCES_SECTION_NAME,
-        'rsi:pending-notice',
+        'rsi:machine-access', 'rsi:pending-notice',
       ])
       assert.equal(appliedSkillProvider, true)
-      assert.deepEqual(appliedCommands, ['rsi-remember', 'rsi-memory', 'rsi-forget', 'rsi-diag', 'rsi-review', 'rsi-approve', 'rsi-reject'])
+      assert.deepEqual(appliedCommands, ['rsi-remember', 'rsi-memory', 'rsi-forget', 'rsi-restore', 'rsi-diag', 'rsi-review', 'rsi-approve', 'rsi-reject'])
       handle.skillProvider.dispose()
     } finally {
       fs.rmSync(tmpRoot, { recursive: true, force: true })
@@ -361,6 +365,7 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         '--user token: sk-xxxxxxxxxxxxxxxx',
         'P@ssw0rd!',
         'PGPASSWORD=xxx',
+        'sudo 要的话就填 zhaolei1988',
       ]) {
         const res = await handleRememberCommand(
           {},
@@ -510,6 +515,8 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         { rsiDir, homeDir },
       )
 
+      // macOS starts file watchers asynchronously and misses what is written before that.
+      await new Promise(resolve => setTimeout(resolve, 150))
       // Write a new SKILL.md under projects/<key>/skills/
       const newSkillDir = path.join(projDir, 'skills', 'rsi-auto-discovered')
       fs.mkdirSync(newSkillDir, { recursive: true })

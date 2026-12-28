@@ -20,6 +20,10 @@ import type { LlmTokenUsage } from './llm-client.ts'
 export const DEFAULT_DAILY_TOKENS_BUDGET = 200_000
 export const DEFAULT_PER_EPISODE_TOKENS_BUDGET = 200_000
 
+/** Usage tags with this prefix count toward the extraction cap, not `dailyTokens`. */
+export const EXTRACT_TAG_PREFIX = 'extract:'
+export const DEFAULT_DAILY_EXTRACT_TOKENS = 500_000
+
 export interface RsiBudgetConfig {
   dailyTokens?: number
   perEpisodeTokens?: number
@@ -39,6 +43,8 @@ export interface DailyTokenUsageRecord {
   paused: boolean
   noticeShownCount: number
   byItem: Record<string, number>
+  /** Session extraction (`extract:` tags), which has its own daily cap and never pauses proposals. */
+  extractTokens?: number
 }
 
 export function getDateKey(now: Date = new Date()): string {
@@ -71,6 +77,7 @@ export function readDailyTokenUsage(
             parsed.byItem && typeof parsed.byItem === 'object'
               ? (parsed.byItem as Record<string, number>)
               : {},
+          ...(Number(parsed.extractTokens) > 0 ? { extractTokens: Number(parsed.extractTokens) } : {}),
         }
       }
     }
@@ -121,6 +128,11 @@ export function recordTokenConsumption(
   const perEpisodeLimit = budget.perEpisodeTokens ?? DEFAULT_PER_EPISODE_TOKENS_BUDGET
 
   const record = readDailyTokenUsage(rsiDir, now)
+  if (itemKey?.startsWith(EXTRACT_TAG_PREFIX)) {
+    record.extractTokens = (record.extractTokens ?? 0) + usage.totalTokens
+    writeDailyTokenUsage(rsiDir, record)
+    return { record, dailyExceeded: false, perEpisodeExceeded: false }
+  }
   record.inputTokens += usage.inputTokens
   record.outputTokens += usage.outputTokens
   record.totalTokens += usage.totalTokens
@@ -140,6 +152,15 @@ export function recordTokenConsumption(
 
   writeDailyTokenUsage(rsiDir, record)
   return { record, dailyExceeded, perEpisodeExceeded }
+}
+
+/** Whether session extraction may make another model call today. */
+export function checkExtractAllowance(
+  rsiDir: string,
+  dailyTokens: number = DEFAULT_DAILY_EXTRACT_TOKENS,
+  now: Date = new Date(),
+): boolean {
+  return (readDailyTokenUsage(rsiDir, now).extractTokens ?? 0) < dailyTokens
 }
 
 /**

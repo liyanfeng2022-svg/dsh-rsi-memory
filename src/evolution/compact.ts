@@ -25,10 +25,13 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import { estimateMarkdownTokens, PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET, USER_PREFERENCES_TOKEN_BUDGET } from '../commands/remember.ts'
 import { redactSensitiveText } from '../extractor/redact.ts'
-import { commitRsiChange, withRsiLock } from '../loader/rsi-repo.ts'
-import { activeAdoptions, readAdoptionEvents } from './adoption.ts'
+import { commitRsiChange, touchSkillsVersion, withRsiLock } from '../loader/rsi-repo.ts'
+import { parseSkillMarkdownContent } from '../loader/skill-provider.ts'
+import { activeAdoptions, appendAdoption, readAdoptionEvents } from './adoption.ts'
+import { entryKey, mergeEvidence, readEvidence, recordEvidence } from './evidence.ts'
 import type { LlmClient } from './llm-client.ts'
 import { INVARIANT_GUARDRAILS_TOKEN_BUDGET } from './probe-l0.ts'
+import { keepFaithful, missingDetails, type RewritePlan } from './rewrite-check.ts'
 
 export const COMPACT_TRIGGER = 0.8
 export const COMPACT_TARGET = 0.6
@@ -171,7 +174,7 @@ export interface CompactionResult {
 export function validateCompaction(
   raw: string,
   count: number,
-): { ok: true; entries: string[] } | { ok: false; reason: string } {
+): { ok: true; entries: string[]; plan: RewritePlan } | { ok: false; reason: string } {
   let json: any
   try {
     json = JSON.parse(/\{[\s\S]*\}/.exec(raw)?.[0] ?? '')
@@ -182,20 +185,28 @@ export function validateCompaction(
   const dropped: Array<{ index: unknown; reason: unknown }> = Array.isArray(json?.dropped) ? json.dropped : []
   const covered = new Set<number>()
   const texts: string[] = []
+  const plan: RewritePlan = { rewrites: [], dropped: [] }
+  const inRange = (i: unknown): i is number => Number.isInteger(i) && (i as number) >= 1 && (i as number) <= count
   for (const e of entries) {
     if (typeof e.text !== 'string' || !e.text.trim().startsWith('- ') || !Array.isArray(e.sources) || e.sources.length === 0) {
       return { ok: false, reason: 'malformed entry' }
     }
     for (const s of e.sources) if (typeof s === 'number') covered.add(s)
-    texts.push(e.text.trim().replace(/\n+/g, ' '))
+    const sources = [...new Set(e.sources.filter(inRange))]
+    // Text that comes from no entry was made up.
+    if (sources.length === 0) return { ok: false, reason: 'malformed entry' }
+    const text = e.text.trim().replace(/\n+/g, ' ')
+    texts.push(text)
+    plan.rewrites.push({ text, sources: sources.map(i => i - 1) })
   }
   for (const d of dropped) {
     if (typeof d.index !== 'number' || typeof d.reason !== 'string' || !d.reason.trim()) return { ok: false, reason: 'drop without reason' }
     covered.add(d.index)
   }
+  plan.dropped = [...new Set(dropped.map(d => d.index).filter(inRange))].map(i => i - 1).filter(i => !plan.rewrites.some(e => e.sources.includes(i)))
   for (let i = 1; i <= count; i++) if (!covered.has(i)) return { ok: false, reason: `entry ${i} lost` }
   if (texts.some(t => redactSensitiveText(t, { hasAuthContext: true }) !== t)) return { ok: false, reason: 'secret-like text' }
-  return { ok: true, entries: texts }
+  return { ok: true, entries: texts, plan }
 }
 
 export interface CompactMemoryOptions {
@@ -271,66 +282,79 @@ export async function compactMemoryFile(
     .map((b, i) => `${i + 1}. ${b.slice(2)}`)
     .join('\n')}\n</entries>`
 
-  let raw: string
-  try {
-    raw = await llm.complete(systemPrompt, [{ role: 'user', content: prompt }], {
+  const mode = perEntry ? ('per-entry' as const) : ('merge' as const)
+  const evidence = readEvidence(rsiDir)
+  const compactSet = new Set(bullets)
+  /** One rewrite with its damaged entries put back, and the file it would make. */
+  const attempt = async (feedback: string) => {
+    const raw = await llm.complete(systemPrompt, [{ role: 'user', content: prompt + feedback }], {
       tag: `compact:${ref.label}`,
       maxTokens: COMPACT_MAX_TOKENS,
       reasoningEffort: 'low',
     })
-  } catch (err) {
-    const reason = String(err)
-    recordFailure(rsiDir, ref.label, contentHash, reason, now)
-    return { compacted: false, before, reason, mode: perEntry ? 'per-entry' : 'merge' }
-  }
-
-  const checked = validateCompaction(raw, bullets.length)
-  if (!checked.ok) {
-    recordFailure(rsiDir, ref.label, contentHash, checked.reason, now)
-    return { compacted: false, before, reason: checked.reason, mode: perEntry ? 'per-entry' : 'merge' }
-  }
-
-  // Keep headings, other non-entry lines and trial entries where they were; replace settled entries.
-  const compactSet = new Set(bullets)
-  let inserted = false
-  const out: string[] = []
-  for (const l of lines) {
-    if (compactSet.has(l.trim())) {
-      if (!inserted) {
-        out.push(...checked.entries)
-        inserted = true
+    const checked = validateCompaction(raw, bullets.length)
+    if (!checked.ok) throw new Error(checked.reason)
+    const { rewrites, problems } = await keepFaithful(bullets, checked.plan, evidence, llm)
+    // Keep headings, other non-entry lines and trial entries where they were; replace settled entries.
+    let inserted = false
+    const out: string[] = []
+    for (const l of lines) {
+      if (compactSet.has(l.trim())) {
+        if (!inserted) {
+          out.push(...rewrites.map(r => r.text))
+          inserted = true
+        }
+        continue
       }
-      continue
+      out.push(l)
     }
-    out.push(l)
+    const next = `${out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\n+$/, '')}\n`
+    const after = estimateMarkdownTokens(next)
+    const preferred = after <= ref.budget * COMPACT_TARGET
+    const small = preferred || (after <= ref.budget && before > 0 && (before - after) / before >= COMPACT_MIN_REDUCTION_RATIO)
+    return { rewrites, problems, next, after, preferred, small }
   }
-  const next = `${out.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\n+$/, '')}\n`
-  const after = estimateMarkdownTokens(next)
 
-  const hitPreferredTarget = after <= ref.budget * COMPACT_TARGET
-  const hitFallbackTarget =
-    !hitPreferredTarget &&
-    after <= ref.budget &&
-    before > 0 &&
-    (before - after) / before >= COMPACT_MIN_REDUCTION_RATIO
-
-  if (!hitPreferredTarget && !hitFallbackTarget) {
+  let result: Awaited<ReturnType<typeof attempt>>
+  try {
+    result = await attempt('')
+    // Entries put back can undo the whole gain, so say what went wrong and try once more.
+    if (!result.small && result.problems.length > 0) {
+      result = await attempt(`\n\n上一次精简改变了原意，这次要避免：\n${result.problems.map(p => `- ${p}`).join('\n')}`)
+    }
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err)
+    recordFailure(rsiDir, ref.label, contentHash, reason, now)
+    return { compacted: false, before, reason, mode }
+  }
+  const { rewrites, next, after } = result
+  if (!result.small) {
     recordFailure(rsiDir, ref.label, contentHash, 'still too large', now)
-    return { compacted: false, before, after, reason: 'still too large', mode: perEntry ? 'per-entry' : 'merge' }
+    return { compacted: false, before, after, reason: 'still too large', mode }
   }
 
+  const hitFallbackTarget = !result.preferred
   const suffix = hitFallbackTarget ? '，未达目标' : ''
-  await withRsiLock(rsiDir, () => {
+  const written = await withRsiLock(rsiDir, () => {
+    // Something was added or removed while the model was answering: keep it and try again later.
+    if (fs.readFileSync(ref.file, 'utf8') !== text) return false
     fs.writeFileSync(ref.file, next, 'utf8')
     clearFailure(rsiDir, ref.label)
-    commitRsiChange(rsiDir, [ref.file], `chore(rsi): compact ${ref.label} (${before} → ${after} tokens${suffix})`)
+    const changed = [ref.file]
+    for (const { text: entry, sources } of rewrites) {
+      const found = mergeEvidence(sources.map(i => evidence.get(entryKey(bullets[i]!)) ?? null))
+      if (found && !bullets.includes(entry)) changed.push(recordEvidence(rsiDir, entry, found, now))
+    }
+    commitRsiChange(rsiDir, [...new Set(changed)], `chore(rsi): compact ${ref.label} (${before} → ${after} tokens${suffix})`)
+    return true
   })
+  if (!written) return { compacted: false, before, reason: 'file changed meanwhile' }
   return {
     compacted: true,
     before,
     after,
     partialTarget: hitFallbackTarget,
-    mode: perEntry ? 'per-entry' : 'merge',
+    mode,
   }
 }
 
@@ -359,6 +383,7 @@ export async function tightenSingleEntry(
     const checked = validateCompaction(raw, 1)
     if (!checked.ok || checked.entries.length !== 1) return bullet
     const candidate = checked.entries[0]!
+    if (missingDetails([bullet], candidate).length > 0) return bullet
     return estimateMarkdownTokens(candidate) < before ? candidate : bullet
   } catch {
     return bullet
@@ -368,6 +393,8 @@ export async function tightenSingleEntry(
 function normalizeForDedupe(text: string): string {
   return text
     .replace(/^-\s*/, '')
+    .replace(/^\[本项目特例\]\s*/i, '')
+    .replace(/^\[project override\]\s*/i, '')
     .replace(/（记录于[^）]*）/g, '')
     .replace(/\([^)]*recorded[^)]*\)/gi, '')
     .toLowerCase()
@@ -388,30 +415,267 @@ function extractNumbers(text: string): string[] {
   return [...new Set((text.match(/\d+(?:\.\d+)?/g) ?? []))].sort()
 }
 
+/**
+ * Mutually-exclusive developer convention / toolchain slot families.
+ * When a project memory entry and a global preference mention different options within the same
+ * family (e.g., global `pnpm` vs project `npm`, or global `venv` vs project `poetry`), the project
+ * entry is a deliberate project-scoped override rather than a duplicate!
+ */
+const OVERRIDE_SLOT_FAMILIES: ReadonlyArray<ReadonlyArray<{ token: string; re: RegExp }>> = [
+  [
+    { token: 'npm', re: /\bnpm\b/i },
+    { token: 'pnpm', re: /\bpnpm\b/i },
+    { token: 'yarn', re: /\byarn\b/i },
+    { token: 'bun', re: /\bbun\b/i },
+  ],
+  [
+    { token: 'venv', re: /\bvenv\b/i },
+    { token: 'poetry', re: /\bpoetry\b/i },
+    { token: 'conda', re: /\bconda\b/i },
+    { token: 'pipenv', re: /\bpipenv\b/i },
+    { token: 'uv', re: /\buv\b/i },
+  ],
+  [
+    { token: 'vitest', re: /\bvitest\b/i },
+    { token: 'jest', re: /\bjest\b/i },
+    { token: 'mocha', re: /\bmocha\b/i },
+    { token: 'pytest', re: /\bpytest\b/i },
+    { token: 'unittest', re: /\bunittest\b/i },
+  ],
+  [
+    { token: 'zh', re: /中文|简体/ },
+    { token: 'en', re: /英文|\benglish\b/i },
+  ],
+  [
+    { token: 'tabs', re: /\btabs?\b|制表符/i },
+    { token: 'spaces', re: /\bspaces?\b|空格缩进/i },
+  ],
+  [
+    { token: 'esm', re: /\besm\b|es\s*modules?/i },
+    { token: 'cjs', re: /\bcjs\b|commonjs/i },
+  ],
+]
+
+export function hasConflictingOverrideSlot(projectBullet: string, globalBullet: string): boolean {
+  const projNums = extractNumbers(projectBullet)
+  const globNums = extractNumbers(globalBullet)
+  if (projNums.length > 0 && globNums.length > 0 && projNums.join(',') !== globNums.join(',')) {
+    return true
+  }
+  for (const family of OVERRIDE_SLOT_FAMILIES) {
+    const pHits = family.filter(item => item.re.test(projectBullet)).map(i => i.token)
+    const gHits = family.filter(item => item.re.test(globalBullet)).map(i => i.token)
+    if (pHits.length > 0 && gHits.length > 0 && pHits.join(',') !== gHits.join(',')) {
+      return true
+    }
+  }
+  return false
+}
+
+function bigramJaccard(aStr: string, bStr: string): number {
+  const a = charBigrams(aStr)
+  const b = charBigrams(bStr)
+  let inter = 0
+  for (const g of a) if (b.has(g)) inter++
+  const union = a.size + b.size - inter
+  return union > 0 ? inter / union : 0
+}
+
 function isCrossScopeDuplicate(projectBullet: string, globalBullet: string): boolean {
   const normProj = normalizeForDedupe(projectBullet)
   const normGlob = normalizeForDedupe(globalBullet)
   if (!normProj || !normGlob) return false
-  // If numeric parameters differ (e.g. 60s vs 90s), treat as an intentional project override.
-  const projNums = extractNumbers(projectBullet)
-  const globNums = extractNumbers(globalBullet)
-  if (projNums.length > 0 && globNums.length > 0 && projNums.join(',') !== globNums.join(',')) {
+  // If numeric parameters or toolchain slots differ (e.g. Python 3.9 vs 3.11, poetry vs venv),
+  // treat as an intentional project override rather than a redundant copy.
+  if (hasConflictingOverrideSlot(projectBullet, globalBullet)) {
     return false
   }
   if (normProj === normGlob) return true
   if (normProj.length >= 12 && normGlob.includes(normProj)) return true
-  const a = charBigrams(normProj)
-  const b = charBigrams(normGlob)
-  let inter = 0
-  for (const g of a) if (b.has(g)) inter++
-  const union = a.size + b.size - inter
-  return union > 0 && inter / union >= 0.72
+  return bigramJaccard(normProj, normGlob) >= 0.72
 }
 
 /**
- * Zero-token background cross-scope deduplication: removes project bullets that are already
- * covered verbatim or near-verbatim by global `user/preferences.md` or `invariant/guardrails.md`
- * (while preserving project entries with distinct numeric overrides).
+ * Detect whether a project bullet overrides a global preference on the same topic
+ * (shares topic vocabulary >= 0.22 Jaccard or common domain keyword while differing in version/tool slot).
+ */
+export function isIntentionalProjectOverride(projectBullet: string, globalBullet: string): boolean {
+  if (!hasConflictingOverrideSlot(projectBullet, globalBullet)) return false
+  const normProj = normalizeForDedupe(projectBullet)
+  const normGlob = normalizeForDedupe(globalBullet)
+  if (bigramJaccard(normProj, normGlob) >= 0.2) return true
+  const sharedTopicKeywords = ['python', 'node', '包管理', '虚拟环境', '测试', '语言', '缩进', '超时', 'timeout', '端口']
+  return sharedTopicKeywords.some(
+    kw => projectBullet.toLowerCase().includes(kw) && globalBullet.toLowerCase().includes(kw),
+  )
+}
+
+/**
+ * Hot-to-Cold Tier Offloading (v0.4.0 P0):
+ *
+ * When a hot always-on memory file (`invariant/guardrails.md` or `projects/<k>/1_declarative_memory.md`)
+ * approaches or exceeds its token cap, scans settled bullets for heavy multi-step procedural
+ * entries (`>= minTokens`, default 80 tokens, with multi-step arrows/numbered steps/command chains)
+ * and compiles them into cold-tier on-demand `skills/rsi-offload-<hash>/SKILL.md` files.
+ *
+ * Because `SkillProvider` exposes `name` + `description` automatically and injects the body only
+ * when invoked, removing the heavy procedural bullet from the hot file immediately frees always-on
+ * prompt budget without losing any procedural knowledge or requiring an LLM call.
+ */
+export async function offloadProceduralEntriesToSkills(
+  rsiDir: string,
+  ref: MemoryFileRef,
+  options: { minTokens?: number; now?: Date } = {},
+): Promise<{ offloaded: number; before: number; after: number; createdSkills: string[] }> {
+  if (!fs.existsSync(ref.file)) {
+    return { offloaded: 0, before: 0, after: 0, createdSkills: [] }
+  }
+  const text = fs.readFileSync(ref.file, 'utf8')
+  const before = estimateMarkdownTokens(text)
+
+  let scope: 'invariant' | 'domain' | null = null
+  let projectKey: string | null = null
+  let skillsRoot = ''
+  if (ref.label === 'invariant/guardrails.md') {
+    scope = 'invariant'
+    skillsRoot = path.join(rsiDir, 'invariant', 'skills')
+  } else {
+    const m = /^projects\/([^/]+)\/1_declarative_memory\.md$/.exec(ref.label)
+    if (m?.[1]) {
+      scope = 'domain'
+      projectKey = m[1]
+      skillsRoot = path.join(rsiDir, 'projects', projectKey, 'skills')
+    }
+  }
+  if (!scope || !skillsRoot) {
+    return { offloaded: 0, before, after: before, createdSkills: [] }
+  }
+
+  const minTokens = options.minTokens ?? 80
+  const now = options.now ?? new Date()
+  const onTrial = trialLines(rsiDir)
+  const proceduralRe =
+    /(?:→|->|=>|步骤|流程|依次|先[\s\S]{2,60}再[\s\S]{2,60}|(?:\b1[.)、]\s*[\s\S]+?\b2[.)、])|(?:`[^`]+&&[^`]+`))/i
+
+  const lines = text.split(/\r?\n/)
+  const keptLines: string[] = []
+  const pendingSkills: Array<{ skillName: string; skillFile: string; targetRel: string; content: string; sourceBullet: string }> = []
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim()
+    if (!trimmed.startsWith('- ') || onTrial.has(trimmed)) {
+      keptLines.push(rawLine)
+      continue
+    }
+    const tokens = estimateMarkdownTokens(trimmed)
+    if (tokens < minTokens || !proceduralRe.test(trimmed)) {
+      keptLines.push(rawLine)
+      continue
+    }
+
+    const bodyRaw = trimmed.slice(2).trim()
+    const hash = computeContentHash(bodyRaw).slice(0, 8)
+    const asciiWords = (bodyRaw.toLowerCase().match(/[a-z][a-z0-9]{2,14}/g) ?? [])
+      .filter(w => !['the', 'and', 'for', 'with', 'from', 'that', 'this', 'bash', 'read', 'write'].includes(w))
+      .slice(0, 2)
+    const slugCore = asciiWords.length > 0 ? `${asciiWords.join('-')}-${hash.slice(0, 6)}` : `sop-${hash}`
+    const skillName = `rsi-offload-${slugCore}`.replace(/[^a-z0-9-]+/g, '-').replace(/-+/g, '-').replace(/^-|-$/g, '')
+
+    const firstClause = bodyRaw
+      .split(/[。；;：:\n]/)[0]!
+      .replace(/[`*_]/g, '')
+      .trim()
+      .slice(0, 90)
+    const description =
+      firstClause.length >= 12
+        ? `执行相关流程时参考：${firstClause}`
+        : `执行该多步骤标准作业流程（SOP）时按需加载：${bodyRaw.replace(/[`*_]/g, '').slice(0, 75)}`
+
+    const stepParts = bodyRaw
+      .split(/\s*(?:；|;|→|->)\s*/)
+      .map(s => s.trim())
+      .filter(Boolean)
+    const formattedBody =
+      stepParts.length >= 2
+        ? stepParts.map((s, idx) => `${idx + 1}. ${s}`).join('\n')
+        : `- ${bodyRaw}`
+
+    const skillDoc = [
+      '---',
+      `name: ${skillName}`,
+      `description: ${JSON.stringify(description)}`,
+      '---',
+      '',
+      '## 标准执行流程（由常驻记忆自动下沉）',
+      '',
+      formattedBody,
+      '',
+    ].join('\n')
+
+    if (
+      redactSensitiveText(skillDoc, { hasAuthContext: true }) !== skillDoc ||
+      !parseSkillMarkdownContent(skillDoc, `skills/${skillName}/SKILL.md`)
+    ) {
+      keptLines.push(rawLine)
+      continue
+    }
+
+    pendingSkills.push({
+      skillName,
+      skillFile: path.join(skillsRoot, skillName, 'SKILL.md'),
+      targetRel: `skills/${skillName}/SKILL.md`,
+      content: skillDoc,
+      sourceBullet: trimmed,
+    })
+  }
+
+  if (pendingSkills.length === 0) {
+    return { offloaded: 0, before, after: before, createdSkills: [] }
+  }
+
+  const nextHotText = `${keptLines.join('\n').replace(/\n{3,}/g, '\n\n').replace(/\n+$/, '')}\n`
+  const after = estimateMarkdownTokens(nextHotText)
+  const createdSkills: string[] = []
+
+  await withRsiLock(rsiDir, () => {
+    const commitPaths = [ref.file]
+    fs.writeFileSync(ref.file, nextHotText, 'utf8')
+    for (const sk of pendingSkills) {
+      fs.mkdirSync(path.dirname(sk.skillFile), { recursive: true })
+      fs.writeFileSync(sk.skillFile, sk.content, 'utf8')
+      commitPaths.push(sk.skillFile)
+      createdSkills.push(sk.skillName)
+      const adoptPath = appendAdoption(rsiDir, {
+        adoptedAt: now.toISOString(),
+        patchId: `offload-${sk.skillName}`,
+        scope,
+        projectKey,
+        target: sk.targetRel,
+        contentPreview: sk.content.slice(0, 200),
+        content: sk.content,
+        trial: true,
+        topicKeys: [],
+      })
+      commitPaths.push(adoptPath)
+    }
+    touchSkillsVersion(rsiDir)
+    commitRsiChange(
+      rsiDir,
+      commitPaths,
+      `chore(rsi): offload ${pendingSkills.length} procedural entr${pendingSkills.length === 1 ? 'y' : 'ies'} from ${ref.label} to cold skills (${before} → ${after} tokens)`,
+    )
+  })
+
+  return { offloaded: pendingSkills.length, before, after, createdSkills }
+}
+
+/**
+ * Zero-token background cross-scope deduplication & project-override tagging:
+ * - Removes project bullets already covered verbatim or near-verbatim by global `user/preferences.md`
+ *   or `invariant/guardrails.md`.
+ * - Preserves project entries that intentionally override a global preference (e.g., Python 3.9 vs 3.11,
+ *   `poetry` vs `venv`, `npm` vs `pnpm`), explicitly tagging them with `[本项目特例]` so the model
+ *   unambiguously prioritizes the project rule in this workspace.
  */
 export async function deduplicateCrossScopeMemory(rsiDir: string): Promise<number> {
   const globalFiles = [
@@ -440,16 +704,29 @@ export async function deduplicateCrossScopeMemory(rsiDir: string): Promise<numbe
       if (!fs.existsSync(memFile)) continue
       const lines = fs.readFileSync(memFile, 'utf8').split(/\r?\n/)
       let removedInFile = 0
-      const kept = lines.filter(line => {
+      let taggedInFile = 0
+      const kept: string[] = []
+      for (const line of lines) {
         const t = line.trim()
-        if (!t.startsWith('- ')) return true
+        if (!t.startsWith('- ')) {
+          kept.push(line)
+          continue
+        }
         if (globalBullets.some(g => isCrossScopeDuplicate(t, g))) {
           removedInFile++
-          return false
+          continue
         }
-        return true
-      })
-      if (removedInFile > 0) {
+        if (
+          !/^-\s*\[(?:本项目特例|project override)\]/i.test(t) &&
+          globalBullets.some(g => isIntentionalProjectOverride(t, g))
+        ) {
+          kept.push(`- [本项目特例] ${t.replace(/^-\s*/, '')}`)
+          taggedInFile++
+          continue
+        }
+        kept.push(line)
+      }
+      if (removedInFile > 0 || taggedInFile > 0) {
         fs.writeFileSync(memFile, `${kept.join('\n').replace(/\n+$/, '')}\n`, 'utf8')
         changedFiles.push(memFile)
         removedTotal += removedInFile
@@ -459,7 +736,7 @@ export async function deduplicateCrossScopeMemory(rsiDir: string): Promise<numbe
       commitRsiChange(
         rsiDir,
         changedFiles,
-        `chore(rsi): deduplicate ${removedTotal} cross-scope redundant project entr${removedTotal === 1 ? 'y' : 'ies'}`,
+        `chore(rsi): deduplicate & scope-tag cross-scope project memory (${removedTotal} removed)`,
       )
     }
   })

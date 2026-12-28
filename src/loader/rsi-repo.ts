@@ -25,6 +25,7 @@ export interface ProjectMeta {
   root: string
   kind: 'git' | 'directory'
   gitCommonDir?: string
+  remoteUrl?: string
   createdAt: string
 }
 
@@ -42,7 +43,9 @@ export const RSI_GITIGNORE_REQUIRED_LINES = [
   'traces/',
   'statements/',
   'discoveries/',
+  'workflows/',
   'state/',
+  'gate/',
   'analysis/',
   'pending/',
   'proposals/',
@@ -303,6 +306,7 @@ export function readProjectMeta(rsiDir: string, key: string): ProjectMeta | null
     root: raw.root,
     kind: raw.kind,
     ...(typeof raw.gitCommonDir === 'string' ? { gitCommonDir: raw.gitCommonDir } : {}),
+    ...(typeof raw.remoteUrl === 'string' ? { remoteUrl: raw.remoteUrl } : {}),
     createdAt,
   }
 }
@@ -421,6 +425,7 @@ export function ensureProjectDir(
       root: projectKey.root,
       kind: projectKey.kind,
       ...(projectKey.gitCommonDir !== undefined ? { gitCommonDir: projectKey.gitCommonDir } : {}),
+      ...(projectKey.remoteUrl !== undefined ? { remoteUrl: projectKey.remoteUrl } : {}),
       createdAt: now.toISOString(),
     }
     writeJson(metaPath, meta)

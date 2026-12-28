@@ -4,6 +4,8 @@
  * to disk or sending to Proposer LLMs.
  */
 
+import { commandSecrets, statedSecrets, suspects } from './secret-detect.ts'
+
 const SECRET_STRING_PATTERNS: { regex: RegExp; replacement: string }[] = [
   // printf 'pass\n' | ... sudo -S or echo 'pass' | ... sudo -S
   {
@@ -53,7 +55,7 @@ const SECRET_STRING_PATTERNS: { regex: RegExp; replacement: string }[] = [
   },
   // URL embedded credentials: https://user:password@host
   {
-    regex: /([a-z]+:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi,
+    regex: /((?<![a-z])[a-z]{1,20}:\/\/[^/\s:@]+:)([^@\s/]+)(@)/gi,
     replacement: '$1<REDACTED_PASSWORD>$3',
   },
 ]
@@ -70,6 +72,25 @@ const NATURAL_LANGUAGE_SECRET_REGEX =
 
 /** `user/password` credential pairs such as `root/Abc12345!`, matched as a whole token. */
 const USER_SLASH_PASSWORD_REGEX = /(^|\s)([A-Za-z_][\w.-]{0,31})\/([^\s/]{6,64})(?=\s|$)/g
+
+/**
+ * Env-style names with any prefix (`CMI_API_KEY`, `ENGINE_TOKEN`, `WEB_PASS`), assigned with `=` or
+ * `:`, optionally JSON-quoted. Groups: name with connector and opening quote, value.
+ */
+const ENV_SECRET_REGEX =
+  /((?<![A-Z0-9_])(?:[A-Z0-9]+_)*(?:API_?KEY|ACCESS_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|PW)\b(?:\\*["'])?\s*[:=]\s*(?:\\*["'])?)([A-Za-z0-9_+/.@!#%^&*~-]{8,})/g
+
+/** An absolute, home or relative path with at least two segments. */
+const PATH_VALUE_REGEX = /^(?:~|\.{1,2})?\/[\w.@-]+\/|^(?:~|\.{1,2})\//
+
+function looksLikeEnvSecret(lead: string, raw: string): boolean {
+  const value = raw.replace(/[.。]+$/, '')
+  if (PATH_VALUE_REGEX.test(value) || /^\d+\//.test(value)) return false
+  if (/^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+$/.test(value)) return false
+  if (/^\d+$/.test(value)) return value.length >= 16
+  // Without digits only a long quoted literal counts: bare words are usually identifiers.
+  return /\d/.test(value) ? value.length >= 8 : /["']$/.test(lead) && value.length >= 16
+}
 
 /** Values that are never secrets even after a secret keyword (types, empties, booleans). */
 const NON_SECRET_WORDS = new Set([
@@ -92,6 +113,7 @@ export function looksLikeSecretValue(raw: string, strict: boolean): boolean {
   if (value.length < 4) return false
   if (/[㐀-鿿]/.test(value)) return false
   if (value.startsWith('$') || value.startsWith('<REDACTED')) return false
+  if (PATH_VALUE_REGEX.test(value)) return false
   if (/^\d+(?:\.\d+)?[kmgt]?b?$/i.test(value)) return false
   if (NON_SECRET_WORDS.has(value.toLowerCase())) return false
   if (/[()[\]{}]/.test(value)) return false
@@ -120,7 +142,7 @@ function redactNaturalLanguageSecrets(input: string): string {
 /**
  * Detect whether a standalone user message (or single-token string) is a raw password.
  * Carefully avoids false positives on Chinese text ("继续"), file paths ("/Users/..."),
- * URLs, email addresses, host strings ("yf@1.2.3.4"), or normal identifiers/versions.
+ * URLs, email addresses, host strings ("user@1.2.3.4"), or normal identifiers/versions.
  */
 export function isStandalonePasswordMessage(input: string, hasAuthContext = false): boolean {
   if (!input) return false
@@ -172,9 +194,13 @@ export function redactSensitiveText(input: string, options?: { hasAuthContext?: 
     return '<REDACTED_PASSWORD>'
   }
   let out = input
+  for (const secret of [...commandSecrets(input), ...statedSecrets(input), ...suspects(input)].sort((a, b) => b.length - a.length)) out = out.split(secret).join('<REDACTED_PASSWORD>')
   for (const { regex, replacement } of SECRET_STRING_PATTERNS) {
     out = out.replace(regex, replacement)
   }
+  out = out.replace(ENV_SECRET_REGEX, (match, lead: string, value: string) =>
+    looksLikeEnvSecret(lead, value) ? `${lead}<REDACTED_SECRET>` : match,
+  )
   out = redactNaturalLanguageSecrets(out)
   // Also catch shebang + echo inside askpass scripts even when heredoc header is formatted differently
   if (/askpass/i.test(out)) {

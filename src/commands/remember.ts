@@ -16,7 +16,9 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { ownWords, recordEvidence } from '../evolution/evidence.ts'
 import { isStandalonePasswordMessage, redactSensitiveText } from '../extractor/redact.ts'
+import { chatSecrets } from '../extractor/secret-detect.ts'
 import { resolveProjectKey } from '../loader/project-key.ts'
 import {
   commitRsiChange,
@@ -164,7 +166,7 @@ export async function handleRememberCommand(
   }
 
   const redacted = redactSensitiveText(parsed.content, { hasAuthContext: true })
-  if (redacted !== parsed.content || isStandalonePasswordMessage(parsed.content, true)) {
+  if (redacted !== parsed.content || isStandalonePasswordMessage(parsed.content, true) || chatSecrets(parsed.content).length > 0) {
     return {
       kind: 'error',
       text: '检测到疑似密码或密钥，记忆不能保存凭证，请改存到密码管理器。',
@@ -190,7 +192,8 @@ export async function handleRememberCommand(
         } as const
       }
       fs.writeFileSync(prefPath, updated, 'utf8')
-      commitRsiChange(rsiDir, [prefPath], `feat(user): remember preference via /rsi-remember`)
+      const evidence = recordEvidence(rsiDir, parsed.content, ownWords(parsed.content, null, new Date()), new Date())
+      commitRsiChange(rsiDir, [prefPath, evidence], `feat(user): remember preference via /rsi-remember`)
       return {
         kind: 'success',
         text: `已写入用户偏好（user/preferences.md，当前约 ${tokens}/${userBudget} tokens），从下一个会话开始生效。`,
@@ -233,9 +236,10 @@ export async function handleRememberCommand(
       } as const
     }
     fs.writeFileSync(memPath, updated, 'utf8')
+    const evidence = recordEvidence(rsiDir, parsed.content, ownWords(parsed.content, projectKey.key, new Date()), new Date())
     commitRsiChange(
       rsiDir,
-      [memPath, metaPath],
+      [memPath, metaPath, evidence],
       `feat(${projectKey.key}): remember project fact via /rsi-remember`,
     )
     return {

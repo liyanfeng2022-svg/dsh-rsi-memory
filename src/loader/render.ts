@@ -12,7 +12,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import type { ProjectKey } from '../types.ts'
-import { loadToolGuidanceSectionText } from './session-scope.ts'
+import { loadToolGuidanceSectionText, projectMemorySection } from './session-scope.ts'
 
 export function renderMemoryPrompt(
   rsiDir: string,
@@ -42,7 +42,7 @@ export function renderMemoryPrompt(
     const declarativePath = path.join(projDir, '1_declarative_memory.md')
     if (fs.existsSync(declarativePath)) {
       const text = fs.readFileSync(declarativePath, 'utf8').trim()
-      if (text.length > 0) parts.push(text)
+      if (text.length > 0) parts.push(projectMemorySection(text, projKeyStr))
     }
   }
 

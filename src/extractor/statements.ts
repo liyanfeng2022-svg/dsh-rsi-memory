@@ -26,6 +26,7 @@ import type { ParsedSessionV4 } from '../sessions/reader.ts'
 import { getOwnEvents } from '../sessions/reader.ts'
 import type { FrictionEpisode } from '../types.ts'
 import { redactSensitiveText } from './redact.ts'
+import { harvestSessionSecrets } from './secret-harvest.ts'
 import { isQuestionMessage } from './signals.ts'
 
 export interface UserStatement {
@@ -127,6 +128,8 @@ export function extractUserStatements(session: ParsedSessionV4): UserStatement[]
   // repeated by design: they are not things the user had to say again.
   if (session.header.agentPreset === undefined) return []
   const projectKey = resolveProjectKey(session.header.cwd)?.key ?? null
+  // A password may only be told from the rest of the session, such as an ssh login further down.
+  const secrets = harvestSessionSecrets(session)
   const out: UserStatement[] = []
   for (const ev of getOwnEvents(session, true)) {
     if (ev.type !== 'user/message' || ev.data?.source?.kind !== 'user') continue
@@ -135,7 +138,7 @@ export function extractUserStatements(session: ParsedSessionV4): UserStatement[]
     for (const clause of splitClauses(message)) {
       if (!isNaturalLanguageClause(clause) || isQuestionMessage(clause)) continue
       const text = redactSensitiveText(clause, { hasAuthContext: true })
-      if (text.includes('<REDACTED')) continue
+      if (text.includes('<REDACTED') || secrets.some(secret => clause.includes(secret))) continue
       out.push({ sessionId: session.header.id, projectKey, time: ev.time ?? session.header.createdAt, seq: ev.seq, text })
     }
   }

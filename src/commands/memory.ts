@@ -12,10 +12,16 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { activeAdoptions, appendAdoptionEvent, readAdoptionEvents, type AdoptionRecord } from '../evolution/adoption.ts'
 import { listStuckCompactions } from '../evolution/compact.ts'
+import { entryKey } from '../evolution/evidence.ts'
 import { findLifecycleCandidates, type LifecycleCandidate } from '../evolution/lifecycle.ts'
+import { describeLogin, forgetLogin, listLogins, type KnownLogin } from '../evolution/machine-access.ts'
+import { forgetProcedure, listProcedures, type KnownProcedure } from '../evolution/procedures.ts'
 import { INVARIANT_GUARDRAILS_TOKEN_BUDGET } from '../evolution/probe-l0.ts'
 import { computeRecurrenceReport } from '../evolution/report.ts'
-import { appendReviewLog, readReviewLog } from '../evolution/review-log.ts'
+import { readReviewLog, appendReviewLog } from '../evolution/review-log.ts'
+import { readCorrections, undoCorrection, type Correction } from '../evolution/self-check.ts'
+import { computeMemoryRoiReport, countAllRsiSkills } from '../evolution/roi.ts'
+import { readRepeats, type HabitRepeat } from '../evolution/session-extract.ts'
 import { readSessionSummaries } from '../evolution/session-ledger.ts'
 import { resolveProjectKey } from '../loader/project-key.ts'
 import { commitRsiChange, getDefaultRsiDir, withRsiLock } from '../loader/rsi-repo.ts'
@@ -119,6 +125,34 @@ export interface MemoryListExtras {
   lifecycleCandidates?: readonly LifecycleCandidate[]
   recurrenceSummaryLine?: string
   ineffectiveNotes?: readonly string[]
+  /** Times the user mentioned an entry again after it was remembered, by its text. */
+  repeats?: readonly HabitRepeat[]
+  /** Entries changed by self-correction, still undoable. */
+  corrections?: readonly Correction[]
+  /** Ways of doing recurring tasks, numbered after the entries. */
+  procedures?: readonly KnownProcedure[]
+  /** Remembered logins, numbered after the procedures. */
+  logins?: readonly KnownLogin[]
+}
+
+/** How many corrections `/rsi-memory` lists, newest first. */
+const MAX_LISTED_CORRECTIONS = 10
+
+function describeProcedure(p: KnownProcedure): string {
+  const cost = p.callsToFind > p.calls ? `，摸索时用了 ${p.callsToFind} 次调用，照做只要 ${p.calls} 次` : ''
+  const how = p.standing === 'broken' ? '，连续两次照做失败，已停用' : p.standing === 'doubtful' ? '，上次照做失败，下次会先核实' : ''
+  return `${p.goal}（\`${p.name}\`）：${p.steps.length} 步${cost}${p.uses > 0 ? `，用过 ${p.uses} 次` : ''}${how}`
+}
+
+function formatCorrection(c: Correction): string[] {
+  const bare = (line: string) => line.replace(/^-\s*/, '')
+  const what = c.after ? `改为：${bare(c.after)}` : c.movedTo ? `改为只用于项目 ${c.movedTo}` : '已停用'
+  return [`- \`${c.id}\` ${bare(c.before)}`, `  ${what}`, `  你说过：${c.quotes.slice(-3).map(q => `「${q}」`).join('；')}`]
+}
+
+function formatRepeats(entry: ListedEntry, repeats: readonly HabitRepeat[]): string {
+  const again = repeats.filter(r => entryKey(r.entry) === entryKey(entry.line))
+  return again.length > 0 ? `（记住后你又提过 ${again.length} 次，最近一次：「${again.at(-1)!.quote}」）` : ''
 }
 
 export function formatMemoryList(
@@ -131,6 +165,9 @@ export function formatMemoryList(
   const pendingItems = extras.pendingItems ?? []
   const expiredCount = extras.expiredCount ?? 0
   const lifecycleCandidates = extras.lifecycleCandidates ?? []
+  const corrections = extras.corrections ?? []
+  const logins = extras.logins ?? []
+  const procedures = extras.procedures ?? []
 
   if (
     entries.length === 0 &&
@@ -139,7 +176,10 @@ export function formatMemoryList(
     stuckCompactions.length === 0 &&
     pendingItems.length === 0 &&
     expiredCount === 0 &&
-    lifecycleCandidates.length === 0
+    lifecycleCandidates.length === 0 &&
+    corrections.length === 0 &&
+    procedures.length === 0 &&
+    logins.length === 0
   ) {
     return '还没有记住任何内容。用一段时间后会自动积累，也可以用 `/rsi-remember` 直接告诉我。'
   }
@@ -158,7 +198,15 @@ export function formatMemoryList(
       lastScope = e.scope
     }
     const status = e.adoption?.trial ? '（试用中）' : ''
-    lines.push(`${e.number}. ${e.line.replace(/^-\s*/, '')}${status}`)
+    lines.push(`${e.number}. ${e.line.replace(/^-\s*/, '')}${status}${formatRepeats(e, extras.repeats ?? [])}`)
+  }
+  if (procedures.length > 0) {
+    lines.push('\n**做法（遇到同类任务时才加载全文）**')
+    procedures.forEach((p, i) => lines.push(`${entries.length + i + 1}. ${describeProcedure(p)}`))
+  }
+  if (logins.length > 0) {
+    lines.push('\n**本机登录方式（只存在这台电脑上，不含密码）**')
+    logins.forEach((l, i) => lines.push(`${entries.length + procedures.length + i + 1}. ${describeLogin(l)}`))
   }
   if (stuckCompactions.length > 0) {
     lines.push('')
@@ -191,6 +239,12 @@ export function formatMemoryList(
     lines.push(`\n已过期 ${expiredCount} 条（等待超过 30 天，已移至 pending/expired/）。`)
   }
 
+  if (corrections.length > 0) {
+    lines.push('\n**对照你的原话自动纠正的记忆**')
+    for (const c of corrections.slice(-MAX_LISTED_CORRECTIONS).reverse()) lines.push(...formatCorrection(c))
+    lines.push('改错了可以用 `/rsi-restore <id>` 恢复，之后不会再自动改动它。')
+  }
+
   if (lifecycleCandidates.length > 0) {
     lines.push('\n**可能已过期（建议复查）**')
     for (const c of lifecycleCandidates) {
@@ -209,7 +263,8 @@ export async function handleMemoryCommand(ctx: any, invocation: RememberCommandI
   const now = (options.now ?? (() => new Date()))()
   expireOldPendingPatches(rsiDir, now)
 
-  const entries = listVisibleEntries(rsiDir, await currentProjectKey(ctx, invocation, homeDir, rsiDir))
+  const projectKey = await currentProjectKey(ctx, invocation, homeDir, rsiDir)
+  const entries = listVisibleEntries(rsiDir, projectKey)
   const allPending = listPendingPatches(rsiDir)
   const pendingItems: PendingDisplayItem[] = allPending
     .map(p => {
@@ -230,6 +285,8 @@ export async function handleMemoryCommand(ctx: any, invocation: RememberCommandI
   let recurrenceSummaryLine: string | undefined
   const ineffectiveNotes: string[] = []
   const summaries = readSessionSummaries(rsiDir)
+  const skillCounts = countAllRsiSkills(rsiDir)
+  const roiReport = computeMemoryRoiReport(rsiDir, summaries, { now })
   if (adoptions.length > 0 && summaries.length > 0) {
     const recReport = computeRecurrenceReport(adoptions, summaries, now)
     let effective = 0
@@ -251,6 +308,10 @@ export async function handleMemoryCommand(ctx: any, invocation: RememberCommandI
     pendingItems,
     expiredCount,
     lifecycleCandidates,
+    corrections: readCorrections(rsiDir),
+    repeats: readRepeats(rsiDir),
+    procedures: listProcedures(rsiDir, projectKey),
+    logins: listLogins(rsiDir, now),
     ...(recurrenceSummaryLine ? { recurrenceSummaryLine } : {}),
     ...(ineffectiveNotes.length ? { ineffectiveNotes } : {}),
   })
@@ -264,13 +325,29 @@ export async function handleForgetCommand(ctx: any, invocation: RememberCommandI
   const query = invocation.rawInput.trim()
   if (!query) return { kind: 'error', text: '用法：`/rsi-forget <编号 | 关键词>`，编号见 `/rsi-memory`。' }
 
-  const entries = listVisibleEntries(rsiDir, await currentProjectKey(ctx, invocation, homeDir, rsiDir))
-  const matches = /^\d+$/.test(query) ? entries.filter(e => e.number === Number(query)) : entries.filter(e => e.line.includes(query))
+  const projectKey = await currentProjectKey(ctx, invocation, homeDir, rsiDir)
+  const entries = listVisibleEntries(rsiDir, projectKey)
+  const procedures = listProcedures(rsiDir, projectKey)
+  const listed: Array<{ number: number; line: string; entry?: ListedEntry; procedure?: KnownProcedure; login?: KnownLogin }> = [
+    ...entries.map(e => ({ number: e.number, line: e.line.replace(/^-\s*/, ''), entry: e })),
+    ...procedures.map((p, i) => ({ number: entries.length + i + 1, line: describeProcedure(p), procedure: p })),
+    ...listLogins(rsiDir, now).map((l, i) => ({ number: entries.length + procedures.length + i + 1, line: describeLogin(l), login: l })),
+  ]
+  const matches = listed.filter(e => (/^\d+$/.test(query) ? e.number === Number(query) : e.line.includes(query)))
   if (matches.length === 0) return { kind: 'error', text: `没有找到「${query}」。用 \`/rsi-memory\` 查看编号。` }
   if (matches.length > 1) {
-    return { kind: 'error', text: `有 ${matches.length} 条包含「${query}」，请用编号：\n${matches.map(m => `${m.number}. ${m.line.replace(/^-\s*/, '')}`).join('\n')}` }
+    return { kind: 'error', text: `有 ${matches.length} 条包含「${query}」，请用编号：\n${matches.map(m => `${m.number}. ${m.line}`).join('\n')}` }
   }
-  const entry = matches[0]!
+  const { entry, procedure, login } = matches[0]!
+  if (procedure) {
+    await forgetProcedure(rsiDir, procedure, now)
+    return { kind: 'success', text: `已删除做法：${procedure.goal}\n以后不会再自动记住它。` }
+  }
+  if (login) {
+    forgetLogin(rsiDir, login.id, now)
+    return { kind: 'success', text: `已删除：${login.command}\n从下一个会话开始不再使用；以后再用它登录成功，会重新记住。` }
+  }
+  if (!entry) return { kind: 'error', text: `没有找到「${query}」。` }
 
   return await withRsiLock(rsiDir, () => {
     const lines = readLines(entry.file)
@@ -297,6 +374,16 @@ export async function handleForgetCommand(ctx: any, invocation: RememberCommandI
     commitRsiChange(rsiDir, paths, `chore(rsi): forget "${entry.line.slice(2, 40)}" at user request`)
     return { kind: 'success', text: `已删除：${entry.line.replace(/^-\s*/, '')}\n从下一个会话开始不再使用；这次删除也会记下来，避免以后再学回来。` } as const
   })
+}
+
+/** `/rsi-restore <id>`: undo a self-correction for good. */
+export async function handleRestoreCommand(_ctx: any, invocation: RememberCommandInvocation, options: MemoryCommandOptions = {}): Promise<RememberCommandResult> {
+  const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir ?? os.homedir())
+  const id = invocation.rawInput.trim()
+  if (!id) return { kind: 'error', text: '用法：`/rsi-restore <id>`，id 见 `/rsi-memory` 的自动纠正记录。' }
+  const restored = await undoCorrection(rsiDir, id, (options.now ?? (() => new Date()))())
+  if (!restored) return { kind: 'error', text: `没有找到可恢复的纠正「${id}」。用 \`/rsi-memory\` 查看。` }
+  return { kind: 'success', text: `已恢复：${restored.before.replace(/^-\s*/, '')}\n从下一个会话开始生效，以后不会再自动改动它。` }
 }
 
 function readPluginVersion(): string {
@@ -360,6 +447,7 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
   const inTrial = adoptions.filter(a => a.trial && !settledIds.has(a.patchId)).length
   const rolledBack = events.filter(e => e.event === 'rolled_back').length
   const forgotten = events.filter(e => e.event === 'forgotten').length
+  const archivedLowRoi = events.filter(e => e.event === 'archived_low_roi').length
   const kept = events.filter(e => e.event === 'kept').length
 
   const reviews = readReviewLog(rsiDir)
@@ -372,6 +460,8 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
   const expired = countExpiredPendingPatches(rsiDir)
   const stuck = listStuckCompactions(rsiDir)
   const summaries = readSessionSummaries(rsiDir)
+  const skillCounts = countAllRsiSkills(rsiDir)
+  const roiReport = computeMemoryRoiReport(rsiDir, summaries, { now })
   const report = adoptions.length > 0 && summaries.length > 0 ? computeRecurrenceReport(adoptions, summaries, now) : null
   const verdictCounts = { 有效: 0, 暂无差异: 0, 变差: 0, 数据不足: 0 }
   if (report) {
@@ -398,9 +488,10 @@ export function buildDiagnosticReport(rsiDir: string, now: Date = new Date()): s
         ? `（${projectRows.map(r => `${r.label}: ${r.bullets}条/~${r.tokens}t${r.guidance > 0 ? `/工具引导${r.guidance}条` : ''}`).join('；')}，单项目上限 ${PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET}t）`
         : ''),
     `- 工具引导（2_tool_guidance.json）：共 ${totalToolGuidance} 条`,
+    `- 冷层技能（skills/rsi-*/SKILL.md）：活跃 ${skillCounts.invariantSkills + skillCounts.projectSkills} 个（全局 ${skillCounts.invariantSkills} · 项目 ${skillCounts.projectSkills} · 低ROI归档 ${skillCounts.archivedSkills}），累计命中会话 ${roiReport.totalSkillHitSessions} 次，预估节省常驻 ~${roiReport.estimatedSavedAlwaysOnTokens} tokens/轮`,
     '',
     '### 演进与审核健康度',
-    `- 生效记忆：${adoptions.length} 条（试用中 ${inTrial} · 已保留 ${kept} · 自动回滚 ${rolledBack} · 人工遗忘 ${forgotten}）`,
+    `- 生效记忆：${adoptions.length} 条（试用中 ${inTrial} · 已保留 ${kept} · 自动回滚 ${rolledBack} · 低ROI归档 ${archivedLowRoi} · 人工遗忘 ${forgotten}）`,
     `- 审核记录：共 ${reviews.length} 次（approve ${reviewCounts.approve} / edit ${reviewCounts.edit} / reject ${reviewCounts.reject} / unsure ${reviewCounts.unsure}）`,
     `- 待审队列：pending ${pending} 条，expired ${expired} 条`,
     `- 压缩状态：${stuck.length === 0 ? '正常' : `异常（${stuck.length} 个文件连续失败）`}`,
@@ -445,6 +536,12 @@ export function mountMemoryCommands(ctx: any, options: MemoryCommandOptions = {}
     input: { hint: '<编号 | 关键词>' },
     handler: (invocation: RememberCommandInvocation) => handleForgetCommand(ctx, invocation, options),
   })
+  const offRestore = commands.register({
+    name: 'rsi-restore',
+    description: '恢复一条被自动纠正的记忆',
+    input: { hint: '<id>' },
+    handler: (invocation: RememberCommandInvocation) => handleRestoreCommand(ctx, invocation, options),
+  })
   const offDiag = commands.register({
     name: 'rsi-diag',
     description: '生成脱敏诊断摘要（版本、容量、审核与压缩健康度）',
@@ -453,6 +550,7 @@ export function mountMemoryCommands(ctx: any, options: MemoryCommandOptions = {}
   return () => {
     offList?.()
     offForget?.()
+    offRestore?.()
     offDiag?.()
   }
 }
