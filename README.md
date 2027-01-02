@@ -80,7 +80,7 @@ To update a source install, run `git pull && npm run build`, then restart `dsh`.
 | Every 6 hours, and when new friction arrives | Runs an **evolution cycle**: propose → review → apply → evaluate trials → compact if needed |
 | At the end of every evolution cycle | **Self-correction**: checks remembered habits against your own past words (step 9 below) |
 
-You do not need to do anything. Decisions that are yours to make, such as patches waiting for confirmation, are mentioned once in a session and listed in `/rsi-memory`.
+You do not need to do anything. Decisions that are yours to make, such as patches waiting for confirmation, are listed in `/rsi-memory` without interrupting your conversations.
 
 ---
 
@@ -139,6 +139,7 @@ Rules only recognize fixed wording and miss requests phrased differently. So onc
 
 - Every habit must quote your own words, and the program checks the quote. No match, no memory. What the agent said does not count.
 - Habits you stated outright go through the review in step 5 and then take effect automatically. Inferred ones stay candidates until another session shows them again. Candidates never enter a prompt; `/rsi-review` lists them.
+- When you ask for the opposite of an inferred habit in two separate sessions (for example "not this time"), the old habit is replaced and archived automatically; saying so once only waives it for that task.
 - When you have to repeat something already in memory, that is logged as evidence that the entry is not working.
 - Only sessions with new content since the feature was turned on are read; old sessions are not backfilled. Long sessions are read in parts and resume where they stopped.
 
