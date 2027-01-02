@@ -10,7 +10,7 @@ import { readAdoptions } from '../src/evolution/adoption.ts'
 import { gatePendingPatch } from '../src/evolution/auto.ts'
 import { appendReviewLog } from '../src/evolution/review-log.ts'
 import { LlmNoAnswerError, LlmUnavailableError, type LlmClient } from '../src/evolution/llm-client.ts'
-import { OVERTURN_SYSTEM } from '../src/evolution/overturn.ts'
+import { OVERTURN_SYSTEM, SAME_CHANGE_SYSTEM } from '../src/evolution/overturn.ts'
 import {
   extractFromSession,
   readCandidates,
@@ -53,7 +53,7 @@ function session(id: string, cwd: string, messages: Array<[role: 'user' | 'assis
  * Answers with the given items and records every prompt it was sent. Asked whether old entries may
  * go, it agrees, unless `overturn` says otherwise.
  */
-function model(...answers: unknown[][]): LlmClient & { prompts: string[]; asked: string[]; overturn?: () => string } {
+function model(...answers: unknown[][]): LlmClient & { prompts: string[]; asked: string[]; overturn?: () => string; same?: () => string } {
   const prompts: string[] = []
   const asked: string[] = []
   return {
@@ -65,6 +65,7 @@ function model(...answers: unknown[][]): LlmClient & { prompts: string[]; asked:
         if (this.overturn) return this.overturn()
         return JSON.stringify([...asked.at(-1)!.matchAll(/<old id="(\d+)">/g)].map(m => ({ id: Number(m[1]), verdict: 'clash' })))
       }
+      if (system === SAME_CHANGE_SYSTEM) return this.same?.() ?? '{"same":false}'
       prompts.push(messages.map(m => m.content).join('\n'))
       return JSON.stringify(answers[prompts.length - 1] ?? [])
     },
@@ -218,6 +219,26 @@ describe('session habit extraction', () => {
     const { rationale } = listPendingPatches(dir)[0]!.record.patch
     assert.ok(rationale.includes(first!) && rationale.includes(second!), rationale)
     assert.match(rationale, /用户在 2 个不同会话里分别提出/)
+  }))
+
+  it('tells the reviewer that two exemptions from a habit in two sessions end it', withDir(async (dir, cwd) => {
+    const old = '- 改完代码后更新 wiki/ 目录下对应的页面'
+    fs.mkdirSync(path.join(dir, 'user'), { recursive: true })
+    fs.writeFileSync(path.join(dir, 'user', 'preferences.md'), `## User Preferences\n\n${old}\n`)
+    const [first, second] = ['wiki 这回就不更新了', '这次 wiki 那边别动']
+    const change = { memory: '改完代码后不用更新 wiki/', basis: 'inferred', relation: 'contradict', existing: 1 }
+    const llm = Object.assign(model([habit({ ...change, quotes: [first] })], [habit({ ...change, quotes: [second] })]), { same: () => '{"same":true}' })
+    await extractFromSession(dir, session('s1', cwd, [['user', first!]]), llm)
+    await extractFromSession(dir, session('s2', cwd, [['user', second!]]), llm)
+    const { record } = listPendingPatches(dir)[0]!
+    assert.equal(record.patch.op, 'replace_entry')
+    let seen = ''
+    await gatePendingPatch(dir, record, { complete: async system => ((seen = system), '{"decision":"approve","reasons":[],"comment":""}') })
+    // The rule has to name the very words with which the rationale reports the two sessions.
+    const words = /用户在 2 个(不同会话里分别提出)/.exec(record.patch.rationale)![1]!
+    const rule = seen.split('\n').find(line => line.includes('操作是"替换"') && line.includes(words))
+    assert.match(rule ?? '', /这次.*不能.*临时指令/)
+    assert.deepEqual(fs.readFileSync(path.join(dir, 'user', 'preferences.md'), 'utf8').match(/^- .*/gm), ['- 改完代码后不用更新 wiki/'])
   }))
 
   it('counts a request the gate turned down as one-off when another session makes it again', withDir(async (dir, cwd) => {
@@ -400,6 +421,93 @@ describe('session habit extraction', () => {
       const llm = Object.assign(model([mistaken], [mistaken]), { overturn: () => { throw new LlmUnavailableError('down') } })
       assert.equal((await extractFromSession(dir, session('s1', cwd, [['user', said]]), llm)).status, 'unavailable')
       assert.equal(listPendingPatches(dir).length, 0)
+    }))
+  })
+
+  describe('a change of ways that is only seen, never announced', () => {
+    const old = '改完后在根目录建 TODO.md'
+    const now = '改完后不要建 TODO.md'
+    const [first, second] = ['这次别建 TODO.md 了', 'TODO.md 又冒出来了，删掉，别建']
+    const change = (over: object = {}) => habit({ memory: now, basis: 'inferred', relation: 'contradict', existing: 1, quotes: [first], ...over })
+    const remember = (dir: string) => {
+      fs.mkdirSync(path.join(dir, 'user'), { recursive: true })
+      fs.writeFileSync(path.join(dir, 'user', 'preferences.md'), `## User Preferences\n\n- ${old}\n`)
+    }
+    const patches = (dir: string) => listPendingPatches(dir).map(p => [p.record.patch.op, p.record.patch.content, p.record.patch.replacesEntry])
+    const swap = [['replace_entry', `- ${now}`, `- ${old}`]]
+
+    it('takes effect in the second session, whichever entry the model points at', withDir(async (dir, cwd) => {
+      const answers = {
+        'the old one': change({ quotes: [second] }),
+        'the old one, in other words': change({ memory: '不再新建 TODO.md 待办文件', quotes: [second] }),
+        'the old one as a conflict': change({ relation: 'new', existing: undefined, conflicts: [1], quotes: [second] }),
+        'the guess, without the conflict': change({ relation: 'repeat', existing: 2, quotes: [second] }),
+        'the guess and the conflict': change({ relation: 'repeat', existing: 2, conflicts: [1], quotes: [second] }),
+      }
+      for (const [name, answer] of Object.entries(answers)) {
+        const rsi = path.join(dir, name)
+        remember(rsi)
+        const llm = Object.assign(model([change()], [answer]), { same: () => '{"same":true}' })
+        await extractFromSession(rsi, session('s1', cwd, [['user', first!]]), llm)
+        assert.deepEqual([patches(rsi), readCandidates(rsi).length], [[], 1], name)
+        await extractFromSession(rsi, session('s2', cwd, [['user', second!]]), llm)
+        assert.deepEqual(patches(rsi), swap, name)
+        const { patch } = listPendingPatches(rsi)[0]!.record
+        assert.equal(patch.supersedes, true, name)
+        assert.deepEqual(patch.quotes!.map(q => q.text), [first, second], name)
+        assert.equal(readCandidates(rsi).length, 0, name)
+      }
+    }))
+
+    it('clears the other entries it rules out when it takes effect', withDir(async (dir, cwd) => {
+      const other = '交付时附上待办文件'
+      for (const [name, answer] of Object.entries({
+        'at the guess': change({ relation: 'repeat', existing: 3, conflicts: [2], quotes: [second] }),
+        'at the old habit': change({ conflicts: [2], quotes: [second] }),
+      })) {
+        const rsi = path.join(dir, name)
+        remember(rsi)
+        fs.appendFileSync(path.join(rsi, 'user', 'preferences.md'), `- ${other}\n`)
+        const llm = Object.assign(model([change()], [answer]), { same: () => '{"same":true}' })
+        await extractFromSession(rsi, session('s1', cwd, [['user', first!]]), llm)
+        await extractFromSession(rsi, session('s2', cwd, [['user', second!]]), llm)
+        assert.deepEqual(patches(rsi).sort(), [['remove_entry', '', `- ${other}`], ...swap].sort(), name)
+      }
+    }))
+
+    it('does not take the opposite of a guess for its confirmation', withDir(async (dir, cwd) => {
+      const third = '还是不要 TODO.md'
+      const llm = model(
+        [habit({ memory: old, basis: 'inferred', quotes: ['没做完的建个 TODO.md 写进去'] })],
+        [change()],
+        [change({ relation: 'repeat', existing: 2, conflicts: [1], quotes: [third] })],
+      )
+      await extractFromSession(dir, session('s1', cwd, [['user', '没做完的建个 TODO.md 写进去']]), llm)
+      await extractFromSession(dir, session('s2', cwd, [['user', first!]]), llm)
+      assert.deepEqual([patches(dir), readCandidates(dir).map(c => c.patch.content)], [[], [`- ${old}`, `- ${now}`]])
+      assert.deepEqual(readCandidates(dir)[1]!.patch.quotes!.map(q => q.text), [first])
+      await extractFromSession(dir, session('s3', cwd, [['user', third]]), llm)
+      assert.deepEqual(patches(dir), [['append', `- ${now}`, undefined]])
+      assert.deepEqual(readCandidates(dir), [], 'the guess it rules out is gone too')
+    }))
+
+    it('does not count twice within one session', withDir(async (dir, cwd) => {
+      remember(dir)
+      const llm = Object.assign(model([change()], [change({ quotes: [second] })]), { same: () => '{"same":true}' })
+      await extractFromSession(dir, session('s1', cwd, [['user', first!]]), llm)
+      await extractFromSession(dir, session('s1', cwd, [['user', first!], ['assistant', '好'], ['user', second!]]), llm)
+      assert.deepEqual(patches(dir), [])
+    }))
+
+    it('does not put two different new ways together', withDir(async (dir, cwd) => {
+      for (const same of ['{"same":false}', '不知道']) {
+        const rsi = path.join(dir, same)
+        remember(rsi)
+        const llm = Object.assign(model([change()], [change({ memory: '待办写进 issue，不建文件', quotes: [second] })]), { same: () => same })
+        await extractFromSession(rsi, session('s1', cwd, [['user', first!]]), llm)
+        await extractFromSession(rsi, session('s2', cwd, [['user', second!]]), llm)
+        assert.deepEqual([patches(rsi), readCandidates(rsi).length], [[], 2])
+      }
     }))
   })
 

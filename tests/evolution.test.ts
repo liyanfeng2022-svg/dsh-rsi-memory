@@ -731,6 +731,10 @@ describe('Stage 2.6: Serial Evolution Queue & Token Budget', () => {
         warnings.some(w => w.includes('已达每日预算上限') && w.includes('已暂停至次日')),
         `Expected budget pause notice on agent/created, got: ${JSON.stringify(warnings)}`,
       )
+      // Once a day is enough: further sessions that day start quietly.
+      warnings.length = 0
+      agentCreatedListener?.()
+      assert.deepEqual(warnings, [])
 
       // Advance clock to next UTC day (2026-10-27) -> queue should resume and process the remaining cluster
       currentTime = new Date('2026-10-27T01:00:00.000Z')

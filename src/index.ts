@@ -51,6 +51,8 @@ export interface RsiPluginConfig {
   machineAccess?: { enabled?: boolean }
   /** Keep ways of doing recurring tasks that worked, as skills that load on demand (default off). */
   procedures?: { enabled?: boolean }
+  /** Remember which existing skill, or which call, does what the user asks for by name; one line each, no skill is written (default on). */
+  pointers?: { enabled?: boolean }
   /** Output cap per background model call (default 32768; reasoning models need room). */
   maxTokens?: number
   /** Delay before the startup history scan (default 60s). */
@@ -149,6 +151,7 @@ export function apply(ctx: any, config: RsiPluginConfig = {}): RsiPluginHandle {
         ...(config.selfCheck !== undefined ? { selfCheck: config.selfCheck } : {}),
         ...(config.machineAccess !== undefined ? { machineAccess: config.machineAccess } : {}),
         ...(config.procedures !== undefined ? { procedures: config.procedures } : {}),
+        ...(config.pointers !== undefined ? { pointers: config.pointers } : {}),
         ...(config.startupDelayMs !== undefined ? { startupDelayMs: config.startupDelayMs } : {}),
         onWarn: warn,
       })
@@ -157,7 +160,7 @@ export function apply(ctx: any, config: RsiPluginConfig = {}): RsiPluginHandle {
   let disposeSessionScopeHook: (() => void) | undefined
   let disposeRealtimeExtractor: (() => void) | undefined
   if (typeof ctx.on === 'function') {
-    disposeSessionScopeHook = mountSessionScopeHook(ctx, opts)
+    disposeSessionScopeHook = mountSessionScopeHook(ctx, { ...opts, pointers: config.pointers?.enabled !== false, correctPointers: config.selfCheck?.enabled !== false })
     disposeRealtimeExtractor = mountRealtimeFrictionExtractor(ctx, {
       ...opts,
       ...(config.idleExtractMs !== undefined ? { idleExtractMs: config.idleExtractMs } : {}),
@@ -198,6 +201,7 @@ export * from './evolution/portable-export.ts'
 export * from './evolution/probe-l0.ts'
 export * from './evolution/procedure-extract.ts'
 export * from './evolution/procedures.ts'
+export * from './evolution/pointers.ts'
 export * from './evolution/propose-cli.ts'
 export * from './evolution/proposer.ts'
 export * from './evolution/queue.ts'

@@ -67,6 +67,7 @@ import { ONE_OFF, readReviewLog, reviewLessons } from './review-log.ts'
 import { reviewPatch } from './reviewer.ts'
 import { processOwnerId, releaseLeadership, tryAcquireLeadership } from './leader.ts'
 import { refreshPortableMemoryExport } from './portable-export.ts'
+import { extractPointers, notePointerUse } from './pointers.ts'
 import { extractProcedures } from './procedure-extract.ts'
 import { learnFromUse } from './procedures.ts'
 import { pruneLowRoiSkills } from './roi.ts'
@@ -92,6 +93,8 @@ export interface AutoEvolutionOptions {
   machineAccess?: { enabled?: boolean }
   /** Keep ways of doing recurring tasks that worked, as skills (default off; reads within `extract.dailyTokens`). */
   procedures?: { enabled?: boolean }
+  /** Remember which existing skill or call does what the user names (default on; reads within `extract.dailyTokens`, only after a detour). */
+  pointers?: { enabled?: boolean }
   rsiDir: string
   budget?: RsiBudgetConfig
   sessionsRoot?: string
@@ -475,8 +478,17 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
 
   // Off unless asked for: in our tests they did not reliably save tokens, and outdated ones cost some.
   const proceduresEnabled = extractEnabled && options.procedures?.enabled === true
+  // On: in our tests they saved tokens and loops, the background included.
+  const pointersEnabled = extractEnabled && options.pointers?.enabled !== false
   const correct = options.selfCheck?.enabled !== false
   const learnUse = (session: ParsedSessionV4) => {
+    if (pointersEnabled) {
+      try {
+        notePointerUse(rsiDir, session, options.homeDir)
+      } catch (err) {
+        warn(`checking the pointers used in ${session.header.id} failed: ${String(err)}`)
+      }
+    }
     if (!proceduresEnabled) return
     try {
       learnFromUse(rsiDir, session, options.homeDir)
@@ -487,6 +499,7 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
   const markForReading = (id: string) => {
     markForExtraction(rsiDir, id, now())
     if (proceduresEnabled) markForExtraction(rsiDir, id, now(), 'procedure')
+    if (pointersEnabled) markForExtraction(rsiDir, id, now(), 'pointer')
   }
 
   const extractPending = async () => {
@@ -502,7 +515,7 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
         const session = loadForExtraction(id)
         if (!session) continue
         const res = await read(session, id)
-        if (res.status === 'failed' || res.status === 'unavailable') warn(`${kind === 'session' ? 'habit' : 'procedure'} extraction ${res.status} for ${id}: ${res.error}`)
+        if (res.status === 'failed' || res.status === 'unavailable') warn(`${kind === 'session' ? 'habit' : kind} extraction ${res.status} for ${id}: ${res.error}`)
         if (res.status === 'unavailable') return false
         done.set(id, session)
       }
@@ -514,7 +527,8 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
       return extractFromSession(rsiDir, session, llm, { now, allowed, ...home })
     })
     if (reached && proceduresEnabled) await each('procedure', session => extractProcedures(rsiDir, session, llm, { now, allowed, correct, ...home }))
-    const waiting = new Set([...pendingExtractions(rsiDir), ...(proceduresEnabled ? pendingExtractions(rsiDir, 'procedure') : [])])
+    if (reached && pointersEnabled) await each('pointer', session => extractPointers(rsiDir, session, llm, { now, allowed, correct, ...home }))
+    const waiting = new Set([...pendingExtractions(rsiDir), ...(proceduresEnabled ? pendingExtractions(rsiDir, 'procedure') : []), ...(pointersEnabled ? pendingExtractions(rsiDir, 'pointer') : [])])
     // One that went on meanwhile is another object, still to be read.
     for (const [id, session] of done) if (!waiting.has(id) && liveSessions.get(id) === session) liveSessions.delete(id)
   }
@@ -617,9 +631,12 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
       const passive = passiveDiscoveryEpisodesFor(rsiDir, session, options.homeDir)
       const summary = summarizeSession(session, [...friction, ...statements, ...passive], file)
       writeSessionSummary(rsiDir, summary)
-      if (summary.interactive && file.mtimeMs >= readSince) markForReading(session.header.id)
+      const readWhole = summary.interactive && file.mtimeMs >= readSince
+      if (readWhole) markForReading(session.header.id)
       remember({ ...summary, cwd: session.header.cwd })
-      episodes.push(...friction, ...statements, ...passive)
+      // A sentence picked out by its words has lost who said it and what it was about, which
+      // the reading of the whole session keeps: such a session is learnt from once, that way.
+      episodes.push(...friction, ...(readWhole ? [] : statements), ...passive)
     }
     queue.enqueueEpisodes(episodes)
     historyQueued = full
@@ -685,12 +702,13 @@ export function mountAutoEvolution(ctx: any, options: AutoEvolutionOptions): Aut
       const passiveEpisodes = passiveDiscoveryEpisodesFor(rsiDir, parsed, options.homeDir)
       const summary = summarizeSession(parsed, [...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
       writeSessionSummary(rsiDir, summary)
-      if (extractEnabled && summary.interactive) {
+      const readWhole = extractEnabled && summary.interactive
+      if (readWhole) {
         liveSessions.set(parsed.header.id, parsed)
         markForReading(parsed.header.id)
       }
       remember({ ...summary, cwd: parsed.header.cwd })
-      queue.enqueueEpisodes([...frictionEpisodes, ...statementEpisodes, ...passiveEpisodes])
+      queue.enqueueEpisodes([...frictionEpisodes, ...(readWhole ? [] : statementEpisodes), ...passiveEpisodes])
     } catch (err) {
       warn(`statement extraction failed: ${String(err)}`)
       queue.enqueueEpisodes(frictionEpisodes)

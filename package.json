@@ -1,6 +1,6 @@
 {
   "name": "dsh-rsi-memory",
-  "version": "0.4.0",
+  "version": "0.4.5",
   "description": "Self-evolving memory and guardrail plugin for DeepSeek Harness (dsh)",
   "license": "MIT",
   "repository": {

@@ -208,7 +208,7 @@ export function checkBudgetAllowance(
 
 /**
  * If today's budget is paused and the user hasn't been notified yet (or on next session start),
- * return a notice string and increment `noticeShownCount`.
+ * return a notice string and increment `noticeShownCount`. At most once a day.
  */
 export function consumeBudgetPauseNoticeIfAny(
   rsiDir: string,
@@ -220,6 +220,7 @@ export function consumeBudgetPauseNoticeIfAny(
   if (!record.paused && record.totalTokens < dailyLimit) {
     return null
   }
+  if (record.noticeShownCount > 0) return null // once a day, not in every session
   record.paused = true
   record.noticeShownCount += 1
   writeDailyTokenUsage(rsiDir, record)

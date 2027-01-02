@@ -27,8 +27,8 @@ export interface ToolRun {
 const BACKGROUND = /^started background job \S+|\[still running after \S+ moved to background job [^\]]+\]\s*$/
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-/** One line, with line breaks as the `;` they amount to. */
-const squeeze = (s: string) => s.trim().replace(/\\\n/g, ' ').replace(/\s*\n\s*/g, ' ; ').replace(/\s+/g, ' ')
+/** One line, with line breaks as the `;` they amount to, and no quotes around a word that needs none. */
+const squeeze = (s: string) => s.trim().replace(/\\\n/g, ' ').replace(/\s*\n\s*/g, ' ; ').replace(/\s+/g, ' ').replace(/(?<=[ =])(["'])([\w.:/@%+,-]+)\1(?=[ ;|&)]|$)/g, '$2')
 
 export function toolRuns(session: ParsedSessionV4, options: { homeDir?: string; redact?: (text: string) => string } = {}): ToolRun[] {
   const redact = options.redact ?? makeRedactor(session)
@@ -83,6 +83,51 @@ export function toolRuns(session: ParsedSessionV4, options: { homeDir?: string; 
   return [...runs.values()]
 }
 
+const LOOP = /^(.*?)\bfor (\w+) in ([^;]+?) ?; ?do\b ?;? ?(.*?) ?; ?done\b/
+
+/**
+ * A loop over candidates (`for x in a b; do echo "== $x"; cmd $x; done`) as the single tries it was,
+ * each with what it printed. Only when each try announces itself first: otherwise nobody can tell
+ * whose output is whose, and the run stays as it is. A try that printed nothing is `unknown`.
+ */
+export function unrolled(run: ToolRun): ToolRun[] {
+  const m = run.tool === 'bash' && run.outcome !== 'unknown' ? LOOP.exec(squeeze(run.input)) : null
+  if (!m) return [run]
+  const [, before, name, list, body] = m as unknown as [string, string, string, string, string]
+  const variable = new RegExp(`\\$(?:\\{${name}\\}|${name}(?!\\w))`, 'g')
+  const words = list.match(/"[^"]*"|'[^']*'|[^\s"']+/g) ?? []
+  if (words.some(w => (w.startsWith("'") ? false : /[$`]/.test(w)) || (!/^["']/.test(w) && /[*?[{]/.test(w)))) return [run]
+  if (/\b(?:for|while|until|break|continue)\b/.test(body) || body.replace(/"[^"]*"/g, '').match(/'[^']*'/g)?.some(q => q.search(variable) >= 0)) return [run]
+  const says = /^echo ("[^"]*"|[^;&|"'<>]+)(?=\s*[;&])/.exec(body)?.[1]?.trim().replace(/^"|"$/g, '')
+  if (!says || says.search(variable) < 0) return [run]
+
+  // How a try ended, where the loop prints it; printed in a way not known here, nothing is known.
+  const codes = [...body.matchAll(/\becho ("[^"]*\$\?[^"]*"|[^;&|"'<>]*\$\?[^;&|"'<>]*)/g)].map(c => c[1]!.trim().replace(/^"|"$/g, ''))
+  if ((body.match(/\$\?/g)?.length ?? 0) !== codes.length) return [run]
+
+  // The announcement and the exit code are the loop's, not the command's.
+  const own = [`echo ${/^echo ("[^"]*"|[^;&|"'<>]+)/.exec(body)![1]}`, ...[...body.matchAll(/\becho (?:"[^"]*\$\?[^"]*"|[^;&|"'<>]*\$\?[^;&|"'<>]*)/g)].map(c => c[0])]
+    .reduce((b, e) => b.replace(e, () => ''), body).replace(/^[\s;&]+|[\s;&]+$/g, '')
+
+  const values = words.map(w => w.replace(/^["']|["']$/g, ''))
+  const lines = run.output.split('\n')
+  const starts: number[] = []
+  for (const v of values) {
+    const at = lines.findIndex((l, i) => i > (starts.at(-1) ?? -1) && l.trim() === says.replace(variable, () => v).trim())
+    if (at < 0) return [run]
+    starts.push(at)
+  }
+  return values.map((v, i) => {
+    const part = lines.slice(starts[i]! + 1, starts[i + 1])
+    const ending = codes.map(c => new RegExp(`^\\s*${escape(c.replace(variable, () => v)).replace('\\$\\?', '(\\d+)')}\\s*$`))
+    const ends = part.map(l => ending.map(e => e.exec(l)?.[1]).find(x => x !== undefined))
+    const output = part.filter((_, n) => ends[n] === undefined).join('\n').trim()
+    const bad = ends.some(e => e !== undefined && e !== '0') || (i === values.length - 1 && run.outcome === 'failed')
+    const { exit: _, ...rest } = run
+    return { ...rest, seq: run.seq + i / 1000, input: before + own.replace(variable, () => v), output, outcome: bad ? 'failed' : output.replace(/<REDACTED\w*>/g, '').trim() ? 'ok' : 'unknown' }
+  })
+}
+
 /** `<…>` in a saved command stands for a value that changes from time to time. */
 const PLACE = /(<[^<>\n]{1,40}>)/
 
@@ -134,6 +179,13 @@ export function hidesFailure(input: string, command: string): boolean {
   return !/\bpipefail\b/.test(text) && /[|;]|(?<!&)&(?!&)/.test(rest)
 }
 
+/** Whether something else on the line did work too, so that an error may be that one's. What the command is piped into only shows its output. */
+export function sharesLine(input: string, command: string): boolean {
+  let rest = squeeze(input)
+  for (let span = spanOf(rest, command); span; span = spanOf(rest, command)) rest = `${rest.slice(0, span.start)}\0${rest.slice(span.end)}`
+  return rest.split(/;|&&|\|\|/).some(piece => !piece.includes('\0') && doesWork(piece))
+}
+
 /** Whether a command can be run as it stands: every quote closed, every here-document ended. */
 export function isWhole(command: string): boolean {
   let rest = command
@@ -151,13 +203,17 @@ export function isWhole(command: string): boolean {
 const LOOKING = new Set(['ls', 'cat', 'head', 'tail', 'grep', 'egrep', 'rg', 'find', 'fd', 'pwd', 'echo', 'printf', 'cd', 'wc', 'which', 'type', 'sed', 'awk', 'tree', 'file', 'stat', 'du', 'df', 'ps', 'sleep', 'true', 'date', 'whoami', 'sort', 'uniq', 'jq', 'export', 'source', 'set', 'env'])
 const GIT_LOOKING = /^(?:status|log|diff|show|branch|remote|rev-parse|ls-files|blame)$/
 
+/** What only steers a script; `for x in …` names no program at all. */
+const STEERS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '{', 'time'])
+const NO_PROGRAM = new Set(['for', 'done', 'fi', '}', '[', '[[', 'test', 'exit', ':'])
+
 /** Whether a command does more than look around, here or on the machine it logs in to. */
 export function doesWork(command: string): boolean {
   // To the shell a place would be a redirect.
   return parseShell(command.replace(new RegExp(PLACE, 'g'), 'x')).some(c => {
     const remote = remoteCommand(c)
     if (remote !== undefined) return remote === null || (remote ? doesWork(remote) : /<<-?\s*["']?\w/.test(command))
-    const [name, sub] = c.words
-    return !!name && !LOOKING.has(path.posix.basename(name)) && !(name === 'git' && GIT_LOOKING.test(sub ?? ''))
+    const [name, sub] = c.words.slice(c.words.findIndex(w => !STEERS.has(w ?? '')))
+    return !!name && !NO_PROGRAM.has(name) && !LOOKING.has(path.posix.basename(name)) && !(name === 'git' && GIT_LOOKING.test(sub ?? ''))
   })
 }

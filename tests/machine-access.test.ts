@@ -143,6 +143,9 @@ describe('remembered logins', () => {
     learnLogins(dir, session('s1', 0, [["sshpass -p 'Kx7mQ2wz9' ssh -p 2222 root@h ls"]], ['root 密码 Kx7mQ2wz9']))
     assert.ok(!fs.readFileSync(accessPath(dir), 'utf8').includes('Kx7mQ2wz9'))
     assert.match(renderLogins(dir, at(1)), /ssh-copy-id -p 2222 root@h/)
+    // Only along with asking for the password, not whenever the machine is used.
+    assert.match(renderLogins(dir, at(1)), /只在需要用户输密码时/)
+    assert.doesNotMatch(renderLogins(dir, at(1)), /用到这台时告诉用户/)
     learnLogins(dir, session('s2', 2, [['ssh -p 2222 root@h ls']]))
     assert.doesNotMatch(renderLogins(dir, at(3)), /ssh-copy-id/)
   }))

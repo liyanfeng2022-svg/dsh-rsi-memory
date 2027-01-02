@@ -14,7 +14,7 @@ import { gatePendingPatch } from '../src/evolution/auto.ts'
 import { buildMergedPatch } from '../src/evolution/consolidate.ts'
 import { checkFileBudgetForPatch, decideGate } from '../src/evolution/gate.ts'
 import type { LlmClient } from '../src/evolution/llm-client.ts'
-import { buildPendingNoticeText } from '../src/loader/global.ts'
+import { mountGlobalSections } from '../src/loader/global.ts'
 import { initRsiRepo } from '../src/loader/rsi-repo.ts'
 import { PROPOSER_SYSTEM_PROMPT } from '../src/prompts/propose.prompt.ts'
 import type { PendingPatchRecord, ProposedPatch } from '../src/types.ts'
@@ -118,29 +118,29 @@ describe('maintenance-plan sections 2-4: entry cap, pending notice, expiry & lif
     }
   })
 
-  it('injects pending notice only when patches are >= 3 days old, never leaks patch content, and throttles 24h', () => {
+  it('never asks the model to remind the user of what waits; /rsi-memory lists it', async () => {
     const { dir, cleanup } = mkTempRsi()
     try {
       const now = new Date('2026-12-09T10:00:00Z')
-      // Fresh patch (1 day old) -> no notice
-      enqueuePendingPatch(dir, 'c-new', 'proj-a', makePatch({ content: '- SECRET_PATCH_BODY_XYZ' }), new Date('2026-12-08T10:00:00Z'))
-      assert.equal(buildPendingNoticeText(dir, now), '')
+      enqueuePendingPatch(dir, 'c-old', null, makePatch({ scope: 'user', target: 'preferences.md', content: '- 等了五天的改动' }), new Date('2026-12-04T10:00:00Z'))
+      const prefFile = path.join(dir, 'user', 'preferences.md')
+      fs.mkdirSync(path.dirname(prefFile), { recursive: true })
+      fs.writeFileSync(prefFile, '- 临时冻结某配置（记录于 2026-10-01；发布完成后失效）\n', 'utf8')
 
-      // Old patch (5 days old) -> emits notice without patch content
-      enqueuePendingPatch(dir, 'c-old', 'proj-a', makePatch({ content: '- SECRET_PATCH_BODY_OLD' }), new Date('2026-12-04T10:00:00Z'))
-      const notice = buildPendingNoticeText(dir, now)
-      assert.match(notice, /等待用户确认/)
-      assert.match(notice, /最早 5 天前/)
-      assert.match(notice, /\/rsi-memory/)
-      assert.ok(!notice.includes('SECRET_PATCH_BODY_OLD'))
+      const texts: string[] = []
+      const systemPrompt = {
+        section(s: { text: string | ((context: { scope?: object }) => string) }) {
+          texts.push(typeof s.text === 'string' ? s.text : s.text({ scope: {} }))
+          return () => {}
+        },
+      }
+      mountGlobalSections(systemPrompt, { rsiDir: dir, now: () => now })
+      assert.match(texts.join('\n'), /临时冻结某配置/)
+      assert.doesNotMatch(texts.join('\n'), /提醒用户|等待用户确认|待复查|rsi-memory/)
 
-      // Within 24h -> throttled
-      const within24h = new Date('2026-12-09T20:00:00Z')
-      assert.equal(buildPendingNoticeText(dir, within24h), '')
-
-      // After 24h -> emits again
-      const after24h = new Date('2026-12-10T11:00:00Z')
-      assert.match(buildPendingNoticeText(dir, after24h), /等待用户确认/)
+      const res = await handleMemoryCommand({}, { rawInput: '', agent: { id: 'a1', ctx: {} } }, { rsiDir: dir, now: () => now })
+      assert.match(res.text, /待确认补丁[\s\S]*等了五天的改动/)
+      assert.match(res.text, /可能已过期[\s\S]*临时冻结某配置/)
     } finally {
       cleanup()
     }

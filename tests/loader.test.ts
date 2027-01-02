@@ -130,7 +130,7 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
         { rsiDir },
       )
 
-      assert.equal(registeredGlobalSections.length, 4)
+      assert.equal(registeredGlobalSections.length, 3)
       const guardrailsSec = registeredGlobalSections.find(
         s => s.name === INVARIANT_GUARDRAILS_SECTION_NAME,
       )!
@@ -257,7 +257,7 @@ describe('Loader, Repository, SkillProvider & /rsi-remember (Stage 1)', () => {
       assert.deepEqual(appliedSections, [
         INVARIANT_GUARDRAILS_SECTION_NAME,
         USER_PREFERENCES_SECTION_NAME,
-        'rsi:machine-access', 'rsi:pending-notice',
+        'rsi:machine-access',
       ])
       assert.equal(appliedSkillProvider, true)
       assert.deepEqual(appliedCommands, ['rsi-remember', 'rsi-memory', 'rsi-forget', 'rsi-restore', 'rsi-diag', 'rsi-review', 'rsi-approve', 'rsi-reject'])

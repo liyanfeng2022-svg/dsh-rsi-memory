@@ -33,7 +33,7 @@ import { readExtractState, saveRecord } from './extract-state.ts'
 import { evidenceFor, recordEvidence, uniteQuotes, type UserQuote } from './evidence.ts'
 import { addCandidate, habitId, readCandidates, removeCandidate } from './habit-candidates.ts'
 import { LlmNoAnswerError, LlmUnavailableError, type LlmClient } from './llm-client.ts'
-import { checkOverturn } from './overturn.ts'
+import { checkOverturn, isSameChange } from './overturn.ts'
 import { validateProposedPatchL0 } from './probe-l0.ts'
 
 export { readCandidates } from './habit-candidates.ts'
@@ -112,6 +112,7 @@ export const HABIT_SYSTEM = `你负责从编程助手的历史会话中，找出
 - 人人都知道的常识。
 判断方法：换一个新任务，用户还会这样要求吗？拿不准就不记。没有就返回空数组。
 例外：用户指出交付缺了什么、或做法和格式不对（例如没写文档、没测试、没提交、回复太长），即使只说了一次、听起来只针对这次，也要写出来并标 inferred。它要在另一个会话里再次出现才会生效，漏掉比多写更糟。
+例外：已知条目里有一条习惯，而用户这次要的做法和它相反（例如已知"回复里列出测试结果"，用户说"这次测试结果不用列了"），即使说了"这次""这回"，也要写出来：标 inferred，relation 写 contradict 指向那条；已知条目里已经有一条同样的新做法时，写 repeat 指向它，conflicts 列出旧的那条。memory 写新的做法，不带"这次"；scope 和旧的那条相同。它同样要在另一个会话里再次出现才会生效。
 绝对不能写出密码、密钥、令牌的值。
 
 只输出一个 JSON 数组，不要其他文字。每个元素：
@@ -282,7 +283,10 @@ export async function extractFromSession(
         result.ungrounded += habits.length - grounded.length
         // All questions come before the first change, so that a failed call can be tried again.
         const checked: ExtractedHabit[] = []
-        for (const h of grounded) checked.push(await keepWhatStillHolds(h, known, users, project, llm, `${EXTRACT_TAG_PREFIX}overturn:${sessionId}`))
+        for (const h of grounded) {
+          const held = await keepWhatStillHolds(h, known, users, project, llm, `${EXTRACT_TAG_PREFIX}overturn:${sessionId}`)
+          checked.push(await joinEarlierChange(rsiDir, held, known, project, sessionId, llm, `${EXTRACT_TAG_PREFIX}same:${sessionId}`))
+        }
         for (const habit of checked) {
           const own = userQuotes(session, habit.quotes, users, project?.key ?? null)
           const again = route(rsiDir, session, project, habit, userWords(habit.quotes, users), own, known, now(), result)
@@ -343,6 +347,42 @@ async function keepWhatStillHolds(
     ...(rewrites && kept.includes(habit.existing!) ? { relation: 'new' as const, existing: undefined } : {}),
     conflicts: habit.conflicts.filter(n => !kept.includes(n)),
   }
+}
+
+/**
+ * The user departs from a remembered habit without saying it is for good. The second session that does
+ * so in the same way settles it, whichever entry the model points at: the old habit, or the guess the
+ * first session left behind. The habit it was noted against comes first: that is the one it replaces.
+ */
+async function joinEarlierChange(
+  rsiDir: string,
+  habit: ExtractedHabit,
+  known: readonly KnownEntry[],
+  project: ProjectKey | null,
+  sessionId: string,
+  llm: LlmClient,
+  tag: string,
+): Promise<ExtractedHabit> {
+  if (habit.basis !== 'inferred') return habit
+  const candidates = readCandidates(rsiDir)
+  const guessAt = (n: number) => candidates.find(c => c.id === known[n - 1]!.candidateId)
+  const oldOf = (text: string | undefined) => known.findIndex(k => k.source === 'memory' && !k.elsewhere && k.text === text) + 1
+  const match = habit.existing !== undefined ? known[habit.existing - 1]! : undefined
+  if (match?.candidateId) {
+    const old = habit.relation === 'repeat' && !match.elsewhere ? oldOf(guessAt(habit.existing!)?.patch.replacesEntry) : 0
+    return old > 0 ? { ...habit, conflicts: [...new Set([old, ...habit.conflicts])] } : habit
+  }
+  if (habit.relation === 'repeat') return habit
+  const left = [...(habit.existing !== undefined ? [habit.existing] : []), ...habit.conflicts]
+    .filter(n => known[n - 1]!.source === 'memory' && !known[n - 1]!.elsewhere && !outOfReach(habit, known[n - 1]!, project))
+  for (const [i, entry] of known.entries()) {
+    const guess = entry.candidateId && !entry.elsewhere ? guessAt(i + 1) : undefined
+    const old = guess && guess.sessionId !== sessionId ? left.find(n => known[n - 1]!.text === guess.patch.replacesEntry) : undefined
+    if (guess && old !== undefined && await isSameChange(llm, known[old - 1]!.text, guess.patch.content, habit.memory, tag)) {
+      return { ...habit, relation: 'repeat', existing: i + 1, conflicts: [...new Set([old, ...left, ...habit.conflicts])] }
+    }
+  }
+  return habit
 }
 
 /** The quotes, with the messages they come from when a quote leaves out part of one ("from now on…"). */
@@ -426,7 +466,9 @@ function route(
   }
   if (match?.source === 'pending' && habit.relation === 'repeat') return
 
-  const candidate = match?.candidateId && !(match.elsewhere && habit.relation !== 'repeat') ? readCandidates(rsiDir).find(c => c.id === match.candidateId) : undefined
+  const pointedAt = match?.candidateId && !(match.elsewhere && habit.relation !== 'repeat') ? readCandidates(rsiDir).find(c => c.id === match.candidateId) : undefined
+  // The opposite of a guess does not confirm it, nor does the guess speak for its opposite.
+  const candidate = habit.relation === 'contradict' ? undefined : pointedAt
   // Seen again in the same session is not independent evidence.
   if (candidate && habit.relation === 'repeat' && habit.basis === 'inferred' && candidate.sessionId === sessionId) return
 
@@ -467,7 +509,8 @@ function route(
   }
   if (scope === 'domain' && project) ensureProjectDir(rsiDir, project, now)
   enqueuePendingPatch(rsiDir, habitId('habit', projectKey, content), projectKey, patch, now)
-  if (candidate) removeCandidate(rsiDir, candidate.id)
+  if (pointedAt) removeCandidate(rsiDir, pointedAt.id)
+  for (const n of ruledOut(habit, match, known, project)) if (known[n - 1]!.candidateId) removeCandidate(rsiDir, known[n - 1]!.candidateId!)
   result.queued++
   remove(wrong.filter(k => k !== old))
 }

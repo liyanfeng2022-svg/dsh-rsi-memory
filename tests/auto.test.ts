@@ -76,6 +76,47 @@ describe('model gate', () => {
   })
 })
 
+describe('room for habits', () => {
+  // A user's tenth or so habit used to wait for a person although it was stated clearly.
+  const habits = [
+    '每次改动后都要在 notes/ 下新建一篇 Markdown 说明文档，写清这次改了什么',
+    '回复开头先写「结论：」，用一句话说明结果，然后再展开细节。',
+    '每次改完代码都要在 tests/ 下用 unittest 补齐测试并跑通，测试文件名以 test_ 开头，且测试里要包含一个异常输入的用例。',
+    '改完代码后要用 git 提交，提交信息写成「类型: 说明」，类型用 feat、fix、refactor 这类，并在末尾带上改了几个文件。',
+    '每次改动后不要再改根目录的 README.md，改为在根目录维护 TODO.md，把还没做的事和可以继续改进的地方列进去。',
+    '每次改动后都要在 examples/ 目录下加一个能直接运行的 Python 示例脚本',
+    '新写和改过的函数都要有 docstring，并且必须用英文写，不要用中文。',
+    '列勾选清单时只列还没做完的条目，每行以「- [ ] 」开头，不再用「- [x] 」标已完成项，以后默认这样。',
+    '待办里的每一条都要标上优先级。',
+    '修改过的 Python 文件，要在同一目录下备份其原始版本，备份文件名在原文件名后加 .bak，以后每次都这样做。',
+    '回复里要单独列一节，标题叫「请你决定」，列出需要用户拍板的事项；没有就写「无」。',
+    '每次改动后都要把这次改动导出成 .patch 文件，放到 patches/ 目录。',
+  ]
+  const review = reviewer({ decision: 'approve', reasons: [], comment: '' })
+  const learn = async (dir: string, content: string, i: number) =>
+    (await gatePendingPatch(dir, enqueuePendingPatch(dir, `h${i}`, null, { ...memoryPatch(`- ${content}`, 'preferences.md'), scope: 'user' }), review)).action
+
+  it('keeps a dozen ordinary habits without asking anyone', async () => {
+    const dir = tmpRsi()
+    try {
+      for (const [i, habit] of habits.entries()) assert.equal(await learn(dir, habit, i), 'approved', habit)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('still has an end', async () => {
+    const dir = tmpRsi()
+    try {
+      const seen: string[] = []
+      for (let i = 0; i < 40; i++) seen.push(await learn(dir, `${habits[i % habits.length]}（第 ${i} 条）`, i))
+      assert.ok(seen.includes('human'))
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
 describe('trial rollback', () => {
   it('removes an entry whose targeted friction got worse and keeps the others', async () => {
     const dir = tmpRsi()
@@ -227,6 +268,7 @@ describe('incremental history scan', () => {
   it('scans everything first, then only new or changed session logs once the full scan completed', async () => {
     const { mountAutoEvolution } = await import('../src/evolution/auto.ts')
     const { readSessionSummaries } = await import('../src/evolution/session-ledger.ts')
+    const { pendingExtractions } = await import('../src/evolution/extract-state.ts')
     const dir = tmpRsi()
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-sessions-'))
     const writeSession = (id: string, createdAt: number, text: string) => {
@@ -236,8 +278,11 @@ describe('incremental history scan', () => {
       const ev = { type: 'user/message', seq: 1, time: createdAt, data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } }
       fs.writeFileSync(path.join(p, 'session.v4.jsonl'), `${JSON.stringify(header)}\n${JSON.stringify(ev)}\n`)
     }
+    const setTime = (id: string, at: Date) => fs.utimesSync(path.join(root, '--tmp-proj--', id, 'session.v4.jsonl'), at, at)
     writeSession('s1', 1000, '以后都先写测试、确认失败，再写实现')
     writeSession('s2', 2000, '以后都先写测试、确认失败，再写实现')
+    // From before the feature was turned on.
+    for (const id of ['s1', 's2']) setTime(id, new Date('2026-01-01'))
     const auto = mountAutoEvolution({}, { rsiDir: dir, sessionsRoot: root, startupDelayMs: 3_600_000, llmClient: { complete: async () => '{"patches":[]}' } })
     try {
       assert.ok((await auto.scanHistory()) > 0)
@@ -245,8 +290,10 @@ describe('incremental history scan', () => {
       await auto.runCycle() // proposes everything queued, marking the full scan complete
       assert.equal(await auto.scanHistory(), 0)
       writeSession('s3', 3000, '以后都先写测试、确认失败，再写实现')
-      assert.ok((await auto.scanHistory()) > 0)
+      setTime('s3', new Date(Date.now() + 5000))
+      await auto.scanHistory()
       assert.equal(readSessionSummaries(dir).length, 3)
+      assert.deepEqual(pendingExtractions(dir), ['s3']) // new, so it is read whole
     } finally {
       auto.dispose()
       fs.rmSync(dir, { recursive: true, force: true })

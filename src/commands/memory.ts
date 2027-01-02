@@ -15,6 +15,7 @@ import { listStuckCompactions } from '../evolution/compact.ts'
 import { entryKey } from '../evolution/evidence.ts'
 import { findLifecycleCandidates, type LifecycleCandidate } from '../evolution/lifecycle.ts'
 import { describeLogin, forgetLogin, listLogins, type KnownLogin } from '../evolution/machine-access.ts'
+import { describePointer, forgetPointer, pointersOf, type Pointer } from '../evolution/pointers.ts'
 import { forgetProcedure, listProcedures, type KnownProcedure } from '../evolution/procedures.ts'
 import { INVARIANT_GUARDRAILS_TOKEN_BUDGET } from '../evolution/probe-l0.ts'
 import { computeRecurrenceReport } from '../evolution/report.ts'
@@ -133,6 +134,8 @@ export interface MemoryListExtras {
   procedures?: readonly KnownProcedure[]
   /** Remembered logins, numbered after the procedures. */
   logins?: readonly KnownLogin[]
+  /** Which skill or call to use for what the user names, numbered after the logins. */
+  pointers?: readonly Pointer[]
 }
 
 /** How many corrections `/rsi-memory` lists, newest first. */
@@ -168,6 +171,7 @@ export function formatMemoryList(
   const corrections = extras.corrections ?? []
   const logins = extras.logins ?? []
   const procedures = extras.procedures ?? []
+  const pointers = extras.pointers ?? []
 
   if (
     entries.length === 0 &&
@@ -179,7 +183,8 @@ export function formatMemoryList(
     lifecycleCandidates.length === 0 &&
     corrections.length === 0 &&
     procedures.length === 0 &&
-    logins.length === 0
+    logins.length === 0 &&
+    pointers.length === 0
   ) {
     return '还没有记住任何内容。用一段时间后会自动积累，也可以用 `/rsi-remember` 直接告诉我。'
   }
@@ -207,6 +212,10 @@ export function formatMemoryList(
   if (logins.length > 0) {
     lines.push('\n**本机登录方式（只存在这台电脑上，不含密码）**')
     logins.forEach((l, i) => lines.push(`${entries.length + procedures.length + i + 1}. ${describeLogin(l)}`))
+  }
+  if (pointers.length > 0) {
+    lines.push('\n**指路（这个项目里，你说的事直接怎么做）**')
+    pointers.forEach((p, i) => lines.push(`${entries.length + procedures.length + logins.length + i + 1}. ${describePointer(p)}`))
   }
   if (stuckCompactions.length > 0) {
     lines.push('')
@@ -312,6 +321,7 @@ export async function handleMemoryCommand(ctx: any, invocation: RememberCommandI
     repeats: readRepeats(rsiDir),
     procedures: listProcedures(rsiDir, projectKey),
     logins: listLogins(rsiDir, now),
+    pointers: pointersOf(rsiDir, projectKey),
     ...(recurrenceSummaryLine ? { recurrenceSummaryLine } : {}),
     ...(ineffectiveNotes.length ? { ineffectiveNotes } : {}),
   })
@@ -328,17 +338,19 @@ export async function handleForgetCommand(ctx: any, invocation: RememberCommandI
   const projectKey = await currentProjectKey(ctx, invocation, homeDir, rsiDir)
   const entries = listVisibleEntries(rsiDir, projectKey)
   const procedures = listProcedures(rsiDir, projectKey)
-  const listed: Array<{ number: number; line: string; entry?: ListedEntry; procedure?: KnownProcedure; login?: KnownLogin }> = [
+  const logins = listLogins(rsiDir, now)
+  const listed: Array<{ number: number; line: string; entry?: ListedEntry; procedure?: KnownProcedure; login?: KnownLogin; pointer?: Pointer }> = [
     ...entries.map(e => ({ number: e.number, line: e.line.replace(/^-\s*/, ''), entry: e })),
     ...procedures.map((p, i) => ({ number: entries.length + i + 1, line: describeProcedure(p), procedure: p })),
-    ...listLogins(rsiDir, now).map((l, i) => ({ number: entries.length + procedures.length + i + 1, line: describeLogin(l), login: l })),
+    ...logins.map((l, i) => ({ number: entries.length + procedures.length + i + 1, line: describeLogin(l), login: l })),
+    ...pointersOf(rsiDir, projectKey).map((p, i) => ({ number: entries.length + procedures.length + logins.length + i + 1, line: describePointer(p), pointer: p })),
   ]
   const matches = listed.filter(e => (/^\d+$/.test(query) ? e.number === Number(query) : e.line.includes(query)))
   if (matches.length === 0) return { kind: 'error', text: `没有找到「${query}」。用 \`/rsi-memory\` 查看编号。` }
   if (matches.length > 1) {
     return { kind: 'error', text: `有 ${matches.length} 条包含「${query}」，请用编号：\n${matches.map(m => `${m.number}. ${m.line}`).join('\n')}` }
   }
-  const { entry, procedure, login } = matches[0]!
+  const { entry, procedure, login, pointer } = matches[0]!
   if (procedure) {
     await forgetProcedure(rsiDir, procedure, now)
     return { kind: 'success', text: `已删除做法：${procedure.goal}\n以后不会再自动记住它。` }
@@ -346,6 +358,10 @@ export async function handleForgetCommand(ctx: any, invocation: RememberCommandI
   if (login) {
     forgetLogin(rsiDir, login.id, now)
     return { kind: 'success', text: `已删除：${login.command}\n从下一个会话开始不再使用；以后再用它登录成功，会重新记住。` }
+  }
+  if (pointer) {
+    forgetPointer(rsiDir, pointer.id, now)
+    return { kind: 'success', text: `已删除：${describePointer(pointer)}\n从下一个会话开始不再使用。原来的 skill 没有改动。` }
   }
   if (!entry) return { kind: 'error', text: `没有找到「${query}」。` }
 

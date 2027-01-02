@@ -143,7 +143,7 @@ export function describeLogin(l: KnownLogin): string {
   const notes = [
     l.failed ? `${day(l.failAt!)} 连接失败：${FAILURE_TEXT[l.failure ?? 'closed']}，上次成功是 ${day(l.okAt)}` : '',
     l.sudo === 'password' ? 'sudo 要密码，由用户自己在终端执行' : '',
-    l.password ? `还在用密码登录；用到这台时告诉用户，在自己的终端运行 \`ssh-copy-id${l.port ? ` -p ${l.port}` : ''}${l.jump ? ` -o ProxyJump=${l.jump}` : ''} ${l.user ? `${l.user}@` : ''}${l.host}\` 配好密钥，以后就不用再发密码` : '',
+    l.password ? `还在用密码登录；只在需要用户输密码时，顺带说一句：在自己的终端运行 \`ssh-copy-id${l.port ? ` -p ${l.port}` : ''}${l.jump ? ` -o ProxyJump=${l.jump}` : ''} ${l.user ? `${l.user}@` : ''}${l.host}\` 配好密钥，以后就不用再输密码` : '',
   ].filter(Boolean)
   return `${l.name ? `${l.name}：` : ''}\`${l.command}\`${notes.length ? `（${notes.join('；')}）` : ''}`
 }

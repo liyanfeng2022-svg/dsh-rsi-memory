@@ -15,6 +15,7 @@
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { renderPointers } from '../evolution/pointers.ts'
 import type { ProjectKey, ToolGuidanceEntry } from '../types.ts'
 import type { GuardCompileOptions, ToolExecutionLike } from './guard-compiler.ts'
 import { loadAndCompileGuardFile } from './guard-compiler.ts'
@@ -29,10 +30,17 @@ export const DOMAIN_TOOL_GUIDANCE_ORDER = 990
 export const DOMAIN_DECLARATIVE_MEMORY_SECTION_NAME = 'rsi:domain-declarative-memory'
 export const DOMAIN_DECLARATIVE_MEMORY_ORDER = 9500
 
+export const POINTERS_SECTION_NAME = 'rsi:pointers'
+export const POINTERS_ORDER = 9490
+
 export interface SessionScopeLoaderOptions extends GuardCompileOptions {
   rsiDir?: string
   homeDir?: string
   now?: Date
+  /** Show which skill or call to use for what the user names (default on). */
+  pointers?: boolean
+  /** Leave out pointers that failed since or whose skill is gone (default true). */
+  correctPointers?: boolean
 }
 
 export interface AgentScopeContextLike {
@@ -134,33 +142,47 @@ export function mountAgentScopeMemory(
   const rsiDir = options.rsiDir ?? getDefaultRsiDir(options.homeDir)
   const homeDir = options.homeDir ?? os.homedir()
   const projectKey = resolveProjectKey(cwd, homeDir, rsiDir)
+  const disposers: Array<() => void> = []
+  const systemPrompt =
+    getService<typeof agentCtx.systemPrompt>(agentCtx, 'systemPrompt')
+  const dispose = () => {
+    for (const undo of disposers.splice(0)) {
+      try {
+        undo()
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // Kept with the local state, so a project may have these before it has a directory of its own.
+  const pointers = options.pointers !== false && systemPrompt ? renderPointers(rsiDir, cwd, { homeDir, correct: options.correctPointers !== false }) : ''
+  if (pointers) {
+    disposers.push(systemPrompt!.section({ name: POINTERS_SECTION_NAME, order: POINTERS_ORDER, interpolate: false, text: pointers }))
+  }
 
   if (!projectKey) {
-    return { projectKey: null, dispose: () => {} }
+    return { projectKey: null, dispose }
   }
 
   if (isProjectArchived(rsiDir, projectKey.key, 180, options.now)) {
-    return { projectKey, dispose: () => {} }
+    return { projectKey, dispose }
   }
 
   const projDir = path.join(rsiDir, 'projects', projectKey.key)
   try {
     const st = fs.statSync(projDir)
-    if (!st.isDirectory()) return { projectKey, dispose: () => {} }
+    if (!st.isDirectory()) return { projectKey, dispose }
     fs.accessSync(projDir, fs.constants.R_OK | fs.constants.X_OK)
   } catch (err: unknown) {
     const code = (err as NodeJS.ErrnoException)?.code
     if (code !== 'ENOENT') {
       options.onWarn?.(`Failed to access project memory directory at ${projDir}: ${String(err)}`)
     }
-    return { projectKey, dispose: () => {} }
+    return { projectKey, dispose }
   }
 
   touchProjectLastUsed(rsiDir, projectKey, options.now)
-
-  const disposers: Array<() => void> = []
-  const systemPrompt =
-    getService<typeof agentCtx.systemPrompt>(agentCtx, 'systemPrompt')
 
   if (systemPrompt) {
     const guidancePath = path.join(projDir, '2_tool_guidance.json')
@@ -208,15 +230,7 @@ export function mountAgentScopeMemory(
 
   return {
     projectKey,
-    dispose: () => {
-      for (const dispose of disposers.splice(0)) {
-        try {
-          dispose()
-        } catch {
-          // ignore
-        }
-      }
-    },
+    dispose,
   }
 }
 

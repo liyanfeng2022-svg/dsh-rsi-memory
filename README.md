@@ -38,7 +38,7 @@ A self-evolving memory and guardrail plugin for DeepSeek Harness (dsh). It finds
 | **What memory is** | A piece of text or a knowledge graph that the model is trusted to follow | **Several forms**: declarative memory, tool pitfall guidance (`2_tool_guidance.json`), skills (`skills/`), tool guards (`tools.guard`) and log-only shadow guards |
 | **Checks before writing** | Usually none | Static validation → deduplication and merging → a reviewer model checks each change (true, durable, right scope, helpful); high-risk changes go to you |
 | **Checks after writing** | Once written, it stays | **Trial period**: recurrence of the targeted problem is tracked after adoption; a change that makes things worse is reverted automatically and recorded as a lesson |
-| **Growth control** | Often no limit | Per-file token caps and a 150-token cap per entry; files above 80% of their cap are compacted; stale entries are flagged for review |
+| **Growth control** | Often no limit | Per-file token caps and a 150-token cap per entry; files above 80% of their cap are compacted; possibly stale entries are listed in `/rsi-memory`, not raised in conversations |
 | **Does it improve itself** | No | **Self-correction**: checks habits against your own past words and server logins against connection outcomes (plus procedures against later runs when enabled); wrong entries are corrected or disabled, and one command undoes it |
 | **Scopes** | One global store that leaks between projects | Three isolated scopes: personal preferences / general guardrails / per-project; worktrees of one repository share project memory, and memory survives `git init` |
 | **Relation to existing rules** | Often duplicates or contradicts `AGENTS.md` | Reads `AGENTS.md` and MCP memory as reference only: rules already written there are not proposed again, and contradictions go to you |
@@ -131,6 +131,8 @@ The plugin parses dsh session logs directly, without calling a model. It extract
 
 Each signal keeps its evidence: your words, the related tool call and its (redacted) arguments, and which session and project it came from. Repeated calls to polling tools (such as `wait_agent`, or MCP `check_run` / `get_status` tools) are normal and are not counted as friction.
 
+`user_repeat` and `user_statement` only become memories in sessions from before the plugin was installed, or when `extract` is turned off. Newer sessions are read whole by the model, which judges by meaning: a sentence on its own does not show that you were quoting someone else, or that a request was for this one file only.
+
 #### Habits extracted by the model after a session
 
 Rules only recognize fixed wording and miss requests phrased differently. So once a session goes idle, the model also reads a **redacted, condensed** copy of it and looks for habits you want kept:
@@ -146,8 +148,16 @@ After an `ssh`, `scp` or `sftp` connection has worked, the plugin remembers how 
 
 - **The evidence is the connection.** Only a login that worked is remembered. When it stops working and another one works, the new one takes its place. While nothing else is known, it is marked as failed with the reason.
 - **What you call a machine** ("the test server") is found by the model and must be your own words. Everything else is read from the commands without a model call.
-- **No passwords.** If you still log in with a password, the assistant is told to suggest the `ssh-copy-id` command that sets up a key, which you run in your own terminal. If `sudo` needs a password, you type it yourself.
+- **No passwords.** If you still log in with a password, the assistant gives you the full `ssh-copy-id` command that sets up a key, but only when it needs you to type the password anyway; you run it in your own terminal. If `sudo` needs a password, you type it yourself.
 - **It stays on this machine**, in `state/machine-access.json`, and is never synced or exported. `/rsi-memory` lists it, `/rsi-forget` deletes an entry, and `machineAccess.enabled: false` turns it off.
+
+#### Which skill or command you mean (on by default)
+
+Sometimes you ask for something by your own name for it, and the assistant opens several skills or fails a few times before it finds the right one. The plugin then notes one line: your wording, and the existing skill or command that did the job. Next time it goes straight there.
+
+- **No skill is written or edited.** The line points to a skill you already have or, if none fits, to the command that worked.
+- **Success is read from the execution log.** Only what really worked is kept. If the command later fails or the skill is gone, the line is no longer used; if another way works, it takes its place. A service that is temporarily unreachable does not count as a failure.
+- Sessions without a detour use no model call for this. `/rsi-memory` lists the lines, `/rsi-forget` removes one, and `pointers.enabled: false` turns the feature off.
 
 #### How to get a recurring task done (off by default)
 
@@ -224,7 +234,7 @@ Every other patch is checked by a **reviewer model**: is it true, is it durable,
 | Reject | Not applied; the reason is recorded as a **review lesson** that the proposer and later reviews take into account |
 | Unsure | Left pending until new evidence makes the group come up again |
 
-Patches waiting for you are listed in `/rsi-memory` by waiting time, with the reason and a before/after diff. If one has waited more than 3 days, you are reminded once in a session (at most once every 24 hours). Patches left for more than 30 days are moved to `pending/expired/`: not deleted, and not applied.
+Patches waiting for you are listed in `/rsi-memory` by waiting time, with the reason and a before/after diff. You are not reminded of them in conversations. Patches left for more than 30 days are moved to `pending/expired/`: not deleted, and not applied.
 
 ### Step 6: applying
 
@@ -253,7 +263,7 @@ Memory is injected into every relevant session; the longer it gets, the more con
 
 | File | Cap |
 |---|---|
-| `user/preferences.md` | 500 tokens |
+| `user/preferences.md` | 1000 tokens |
 | `invariant/guardrails.md` | 1000 tokens |
 | `projects/<project>/1_declarative_memory.md` | 1500 tokens |
 | `projects/<project>/2_tool_guidance.json` | 1000 tokens |
@@ -387,6 +397,8 @@ Add a `config` block for `rsi-memory` in your profile's `cordis.patch.yml` (ever
       enabled: true
     procedures:              # save ways that worked as on-demand skills after a session (off by default)
       enabled: false
+    pointers:                # remember which existing skill or command does what you ask for, one line each, no new skill (on by default)
+      enabled: true
     machineAccess:           # remember on this machine how to log in to your servers, never a password
       enabled: true
     maxTokens: 32768         # output cap for one background model call

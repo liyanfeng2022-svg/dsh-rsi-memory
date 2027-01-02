@@ -8,7 +8,7 @@
  *
  * Constraints:
  * - Authored directly by the human user -> skips Propose & Probe, writes directly and commits to `~/.dsh/rsi`.
- * - Enforces token budgets (`user/preferences.md` <= 500 tokens, `1_declarative_memory.md` <= 1500 tokens).
+ * - Enforces token budgets (`user/preferences.md` <= 1000 tokens, `1_declarative_memory.md` <= 1500 tokens).
  * - Enforces security monotonicity: rejects entries that attempt to weaken permissions, approval policies, or guards.
  * - Takes effect starting from the next session to preserve in-session system prompt prefix cache stability.
  */
@@ -30,7 +30,7 @@ import {
 import type { AgentLike } from '../loader/session-scope.ts'
 import { resolveAgentWorkingDirectory } from '../loader/session-scope.ts'
 
-export const USER_PREFERENCES_TOKEN_BUDGET = 500
+export const USER_PREFERENCES_TOKEN_BUDGET = 1000
 export const PROJECT_DECLARATIVE_MEMORY_TOKEN_BUDGET = 1500
 
 export interface RememberCommandInvocation {

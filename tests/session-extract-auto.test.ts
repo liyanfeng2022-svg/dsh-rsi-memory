@@ -137,6 +137,71 @@ describe('background habit extraction', () => {
     }))
 })
 
+describe('one reader for what the user says', () => {
+  /** The tags of every model call that is not the reading of a whole session. */
+  const watch = () => {
+    const tags: string[] = []
+    const llmClient = {
+      async complete(system: string, _messages: unknown, options?: { tag?: string }) {
+        if (system === HABIT_SYSTEM) return '[]'
+        tags.push(options?.tag ?? '')
+        return '{"patches":[]}'
+      },
+    }
+    return { tags, llmClient, proposals: () => tags.filter(t => /user_statement|user_repeat/.test(t)) }
+  }
+  const later = (file: string) => fs.utimesSync(file, new Date(Date.now() + 5000), new Date(Date.now() + 5000))
+
+  it('does not propose again from single sentences of a session that is read whole', () => {
+    const { llmClient, proposals } = watch()
+    return withAuto({ llmClient }, async (auto, env) => {
+      await auto.scanHistory()
+      // The same sentence in two sessions: a lasting request, and one said again.
+      for (const id of ['s1', 's2']) {
+        later(writeLog(env, id))
+        await auto.scanHistory()
+        await auto.runCycle()
+      }
+      auto.onSessionExtracted(live('s3', env.cwd), [])
+      await until(() => readExtractState(env.rsiDir).sessions['s3']?.pending !== true && 's3' in readExtractState(env.rsiDir).sessions)
+      await auto.runCycle()
+      assert.deepEqual(proposals(), [])
+    })
+  })
+
+  it('still counts what the user had to say again', () => {
+    const { llmClient } = watch()
+    return withAuto({ llmClient }, async (auto, env) => {
+      await auto.scanHistory()
+      for (const id of ['s1', 's2']) {
+        later(writeLog(env, id))
+        await auto.scanHistory()
+      }
+      const summary = fs.readFileSync(path.join(env.rsiDir, 'state', 'sessions', 's2.json'), 'utf8')
+      assert.match(summary, /user_repeat/)
+    })
+  })
+
+  it('still learns from sessions older than the feature, which nothing reads whole', () => {
+    const { llmClient, proposals } = watch()
+    return withAuto({ llmClient }, async (auto, env) => {
+      const old = writeLog(env, 'old')
+      fs.utimesSync(old, new Date('2026-01-01'), new Date('2026-01-01'))
+      await auto.scanHistory()
+      await auto.runCycle()
+      assert.equal(proposals().length, 1)
+    })
+  })
+
+  it('still learns from single sentences when whole sessions are not read', () => {
+    const { llmClient, proposals } = watch()
+    return withAuto({ llmClient, extract: { enabled: false } }, async (auto, env) => {
+      auto.onSessionExtracted(live('s1', env.cwd), [])
+      await until(() => proposals().length > 0)
+    })
+  })
+})
+
 describe('extraction budget', () => {
   it('is separate from the proposal budget', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rsi-extract-budget-'))

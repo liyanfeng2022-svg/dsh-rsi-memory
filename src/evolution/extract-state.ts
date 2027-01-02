@@ -23,7 +23,7 @@ export interface ExtractState {
 }
 
 /** `session` reads for habits (the name of its file predates the second kind). */
-export type ExtractKind = 'session' | 'procedure'
+export type ExtractKind = 'session' | 'procedure' | 'pointer'
 
 const statePath = (rsiDir: string, kind: ExtractKind) => path.join(rsiDir, 'state', `${kind}-extract.json`)
 
